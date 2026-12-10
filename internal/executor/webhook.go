@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"crontab-reminder/internal/outbound"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,9 @@ func (e *WebhookExecutor) Execute(ctx context.Context, runCtx *model.RunContext,
 	if cfg.URL == "" {
 		return model.StepResult{Status: "failed", Error: "webhook config: url is required"}
 	}
+	if err := outbound.Validate(cfg.URL); err != nil {
+		return model.StepResult{Status: "failed", Error: err.Error()}
+	}
 	if cfg.Method == "" {
 		cfg.Method = "POST"
 	}
@@ -44,7 +48,7 @@ func (e *WebhookExecutor) Execute(ctx context.Context, runCtx *model.RunContext,
 
 	req, err := http.NewRequestWithContext(ctx, cfg.Method, cfg.URL, strings.NewReader(body))
 	if err != nil {
-		return model.StepResult{Status: "failed", Error: "create request: " + err.Error()}
+		return model.StepResult{Status: "failed", Error: "invalid webhook request"}
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -62,14 +66,17 @@ func (e *WebhookExecutor) Execute(ctx context.Context, runCtx *model.RunContext,
 	// No client-level timeout: the step's context (set by the scheduler from
 	// step.Timeout) already bounds the request. A fixed client timeout here
 	// would silently cap any longer configured step timeout.
-	client := &http.Client{}
+	client := &http.Client{CheckRedirect: outbound.Redirect}
 	resp, err := client.Do(req)
 	if err != nil {
-		return model.StepResult{Status: "failed", Error: "request: " + err.Error()}
+		return model.StepResult{Status: "failed", Error: outbound.Failure(err).Error()}
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if err != nil {
+		return model.StepResult{Status: "failed", Error: "could not read webhook response"}
+	}
 	status := "success"
 	if resp.StatusCode >= 400 {
 		status = "failed"

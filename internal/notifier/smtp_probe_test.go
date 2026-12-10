@@ -1,7 +1,10 @@
 package notifier
 
 import (
+	"bufio"
 	"context"
+	"crontab-reminder/internal/model"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -55,5 +58,48 @@ func TestProbeSMTPReportsGreetingFailure(t *testing.T) {
 	}
 	if diag.Stages[1].Name != "smtp_greeting" || diag.Stages[1].OK {
 		t.Fatalf("expected failed smtp_greeting stage, got %#v", diag.Stages[1])
+	}
+}
+
+func TestPlainRelayRejectsConfiguredCredentials(t *testing.T) {
+	for _, probe := range []bool{false, true} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan string, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				done <- "accept failed"
+				return
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
+			fmt.Fprint(conn, "220 local test\r\n")
+			reader := bufio.NewReader(conn)
+			reader.ReadString('\n')
+			fmt.Fprint(conn, "250-local\r\n250 AUTH PLAIN\r\n")
+			line, _ := reader.ReadString('\n')
+			done <- line
+		}()
+		cfg := EmailConfig{Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, User: "test", Pass: "synthetic"}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if probe {
+			diag := ProbeSMTP(ctx, cfg, "")
+			if diag.Success || diag.FailedStage != "auth" {
+				t.Error("unexpected probe result")
+			}
+		} else {
+			err = NewEmailNotifier(cfg).Send(ctx, model.NotificationPayload{}, "test@example.invalid")
+			if err == nil || !strings.Contains(err.Error(), "require TLS") {
+				t.Error("unexpected SMTP result")
+			}
+		}
+		cancel()
+		ln.Close()
+		if line := <-done; line != "" {
+			t.Error("client sent data after insecure greeting")
+		}
 	}
 }

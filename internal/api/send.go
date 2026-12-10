@@ -61,6 +61,10 @@ func (s *Server) sendHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.reserveExecution(w) {
+		return
+	}
+	defer func() { <-s.manualSlots }()
 	execID := uuid.NewString()
 
 	// Create adhoc execution
@@ -111,7 +115,7 @@ func (s *Server) sendHandler(w http.ResponseWriter, r *http.Request) {
 			stepRuns = append(stepRuns, es)
 			runCtx.Results[step.StepID] = res
 			failedSteps = append(failedSteps, step.StepID+": "+res.Error)
-			if !step.ContinueOnError {
+			if r.Context().Err() != nil || !step.ContinueOnError {
 				break
 			}
 			continue
@@ -136,7 +140,13 @@ func (s *Server) sendHandler(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			if attempt < maxAttempts {
-				time.Sleep(sendBackoff(attempt))
+				select {
+				case <-time.After(sendBackoff(attempt)):
+				case <-r.Context().Done():
+				}
+				if r.Context().Err() != nil {
+					break
+				}
 			}
 		}
 
@@ -147,7 +157,7 @@ func (s *Server) sendHandler(w http.ResponseWriter, r *http.Request) {
 
 		if res.Status == "failed" {
 			failedSteps = append(failedSteps, step.StepID+": "+res.Error)
-			if !step.ContinueOnError {
+			if r.Context().Err() != nil || !step.ContinueOnError {
 				break
 			}
 		}
@@ -159,7 +169,9 @@ func (s *Server) sendHandler(w http.ResponseWriter, r *http.Request) {
 		finalStatus = model.ExecutionFailed
 		finalErr = strings.Join(failedSteps, "; ")
 	}
-	_ = s.store.MarkExecutionFinished(r.Context(), execID, finalStatus, time.Now().UTC(), finalErr)
+	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancelFinish()
+	_ = s.store.MarkExecutionFinished(finishCtx, execID, finalStatus, time.Now().UTC(), finalErr)
 
 	writeJSON(w, http.StatusOK, sendResponse{
 		ExecutionID: execID,

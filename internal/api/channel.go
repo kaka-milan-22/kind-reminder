@@ -107,16 +107,6 @@ func (s *Server) deleteChannel(w http.ResponseWriter, r *http.Request) {
 
 // maskChannelConfig returns a copy of the channel with sensitive config fields redacted.
 func maskChannelConfig(ch model.ChannelResource) model.ChannelResource {
-	var cfg map[string]any
-	if err := json.Unmarshal(ch.Config, &cfg); err != nil {
-		return ch
-	}
-	for _, k := range []string{"bot_token", "pass", "password", "smtp_pass", "secret", "token"} {
-		if _, ok := cfg[k]; ok {
-			cfg[k] = "***"
-		}
-	}
-	masked, _ := json.Marshal(cfg)
-	ch.Config = masked
+	ch.Config = maskedConfig(ch.Config)
 	return ch
 }

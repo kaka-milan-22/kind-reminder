@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 # kind-reminder is managed by launchd (see deploy/com.bbwave.kind-reminder.plist,
 # installed at ~/Library/LaunchAgents/). This script rebuilds the binary and asks
@@ -14,6 +15,10 @@ LOGFILE="kind-reminder.log"
 
 cd "$(dirname "$0")"
 
+[[ -f "$PLIST" && ! -L "$PLIST" && -O "$PLIST" ]] || { echo "Invalid LaunchAgent file"; exit 1; }
+mode=$(stat -f %Lp "$PLIST")
+(( (8#$mode & 022) == 0 )) || { echo "LaunchAgent is group/world writable"; exit 1; }
+[[ ! -L kind-reminder ]] || { echo "Refusing symlink build target"; exit 1; }
 echo "Building..."
 go build -o kind-reminder ./cmd/server
 echo "Build OK."

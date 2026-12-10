@@ -295,7 +295,7 @@ func (s *Scheduler) runJob(ctx context.Context, jobSnapshot *model.Job, execID s
 	finished := time.Now().UTC()
 	if len(failedSteps) > 0 {
 		execErr := strings.Join(failedSteps, "; ")
-		log.Error("execution failed", "error", execErr)
+		log.Error("execution failed", "failed_steps", len(failedSteps))
 		_ = s.store.MarkExecutionFinished(ctx, execID, model.ExecutionFailed, finished, execErr)
 	} else {
 		log.Info("execution success")

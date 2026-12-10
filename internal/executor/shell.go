@@ -3,7 +3,12 @@ package executor
 import (
 	"bytes"
 	"context"
+	"io"
+	"os"
 	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
 
 	"crontab-reminder/internal/model"
 )
@@ -62,13 +67,56 @@ func (e *ShellExecutor) Execute(ctx context.Context, _ *model.RunContext, step m
 	// Run the script through the shell so it supports full shell syntax
 	// (pipes, &&, env expansion, builtins). The whole string is the program;
 	// individual binaries are not invoked directly.
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", cfg.Script)
+	if err := ctx.Err(); err != nil {
+		return model.StepResult{Status: "failed", ExitCode: -1, Error: err.Error()}
+	}
+	cmd := exec.Command("/bin/sh", "-c", cfg.Script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	cmd.Env = []string{}
+	names := []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "TMP", "TEMP"}
+	names = append(names, strings.Split(os.Getenv("SHELL_ENV_ALLOWLIST"), ",")...)
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if value, ok := os.LookupEnv(name); ok {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
+	}
 	stdout := &cappedBuffer{max: maxShellOutputBytes}
 	stderr := &cappedBuffer{max: maxShellOutputBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	err := cmd.Run()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return model.StepResult{Status: "failed", ExitCode: -1, Error: err.Error()}
+	}
+	defer out.Close()
+	diagnostic, err := cmd.StderrPipe()
+	if err != nil {
+		return model.StepResult{Status: "failed", ExitCode: -1, Error: err.Error()}
+	}
+	defer diagnostic.Close()
+	err = cmd.Start()
+	if err == nil {
+		// Keep the group leader unreaped until both streams drain. A background
+		// child can hold a pipe even after the shell itself exits.
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = out.Close()
+			_ = diagnostic.Close()
+		})
+		var readers sync.WaitGroup
+		readers.Go(func() { _, _ = io.Copy(stdout, out) })
+		readers.Go(func() { _, _ = io.Copy(stderr, diagnostic) })
+		readers.Wait()
+		err = cmd.Wait()
+		if !stop() {
+			<-done
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}
 	exitCode := 0
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {

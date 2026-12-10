@@ -19,6 +19,8 @@ import (
 )
 
 func main() {
+	// Database, journal and task-created files are private by default.
+	syscall.Umask(0o077)
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := config.Load()

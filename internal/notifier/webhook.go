@@ -3,6 +3,7 @@ package notifier
 import (
 	"bytes"
 	"context"
+	"crontab-reminder/internal/outbound"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -23,7 +24,7 @@ func NewWebhookNotifier(baseURL string, timeoutSeconds int) *WebhookNotifier {
 	}
 	return &WebhookNotifier{
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		client: &http.Client{
+		client: &http.Client{CheckRedirect: outbound.Redirect,
 			Timeout: time.Duration(timeoutSeconds) * time.Second,
 		},
 	}
@@ -45,15 +46,18 @@ func (n *WebhookNotifier) Send(ctx context.Context, payload model.NotificationPa
 	}
 	b, _ := json.Marshal(body)
 
+	if err := outbound.Validate(url); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid webhook request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := n.client.Do(req)
 	if err != nil {
-		return err
+		return outbound.Failure(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {

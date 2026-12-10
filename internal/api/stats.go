@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crontab-reminder/internal/outbound"
 	"net"
 	"net/http"
 	"time"
@@ -109,7 +110,7 @@ func checkWebhook(ctx context.Context, enabled bool, baseURL string, timeoutSec 
 }
 
 func httpOK(ctx context.Context, method, url string, timeout time.Duration) bool {
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{CheckRedirect: outbound.Redirect, Timeout: timeout}
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return false

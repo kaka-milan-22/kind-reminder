@@ -3,8 +3,11 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"crontab-reminder/internal/model"
 )
@@ -84,5 +87,33 @@ func TestCappedBufferUnderCap(t *testing.T) {
 	}
 	if got := c.String(); got != "hello" {
 		t.Fatalf("String() = %q, want %q", got, "hello")
+	}
+}
+
+func TestShellTimeoutKillsProcessGroup(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "child-finished")
+	t.Setenv("KR_TEST_MARKER", marker)
+	t.Setenv("SHELL_ENV_ALLOWLIST", "KR_TEST_MARKER")
+	for _, script := range []string{`(sleep 0.4; touch "$KR_TEST_MARKER") & wait`, `(sleep 0.4; touch "$KR_TEST_MARKER") &`} {
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		cfg, _ := json.Marshal(shellConfig{Script: script})
+		res := NewShellExecutor().Execute(ctx, nil, model.Step{Config: cfg})
+		cancel()
+		if res.Status != "failed" || res.Error != context.DeadlineExceeded.Error() {
+			t.Fatalf("timeout result: %+v", res)
+		}
+	}
+	time.Sleep(450 * time.Millisecond)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("child survived timeout")
+	}
+}
+
+func TestShellEnvAndOutput(t *testing.T) {
+	t.Setenv("API_TOKEN", "synthetic")
+	t.Setenv("SHELL_ENV_ALLOWLIST", "")
+	res := runShell(t, `test -z "${API_TOKEN+x}" && head -c 80000 /dev/zero`)
+	if res.Status != "success" || len(res.Stdout) != maxShellOutputBytes+len("\n[output truncated]") {
+		t.Fatal("environment or output limit")
 	}
 }

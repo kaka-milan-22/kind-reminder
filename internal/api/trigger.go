@@ -64,29 +64,36 @@ func (s *Server) triggerJob(w http.ResponseWriter, r *http.Request) {
 	// Parse request body (max 64KB)
 	var req triggerRequest
 	if r.ContentLength != 0 {
-		limited := io.LimitReader(r.Body, 64*1024)
-		dec := json.NewDecoder(limited)
+		dec := json.NewDecoder(r.Body)
 		if err := dec.Decode(&req); err != nil && err != io.EOF {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 	}
 
+	if !s.reserveExecution(w) {
+		return
+	}
 	// Insert execution (DB lock — if already running, unique index fires → 409)
 	execID := uuid.NewString()
 	triggeredBy := "api"
 	created, err := s.store.InsertRunningExecution(r.Context(), execID, jobID, nil, model.TriggerTypeManual, triggeredBy, idempotencyKey)
 	if err != nil {
+		<-s.manualSlots
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	if !created {
+		<-s.manualSlots
 		writeErr(w, http.StatusConflict, errors.New("job already running"))
 		return
 	}
 
 	// Launch execution in background (always uses background context so HTTP disconnect doesn't cancel it)
-	go s.runner.RunExecution(context.Background(), job, execID, nil, req.Override)
+	go func() {
+		defer func() { <-s.manualSlots }()
+		s.runner.RunExecution(context.Background(), job, execID, nil, req.Override)
+	}()
 
 	// Check ?wait=true
 	waitParam := r.URL.Query().Get("wait")

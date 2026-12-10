@@ -5,6 +5,11 @@ services:
       dockerfile: Dockerfile
     container_name: kind-reminder
     restart: always
+    # Set to the owner of existing bind-mounted data to run without root.
+    user: "${REMINDER_USER:-0:0}"
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
     environment:
       - DB_PATH=/app/data/reminder.db
     ports:

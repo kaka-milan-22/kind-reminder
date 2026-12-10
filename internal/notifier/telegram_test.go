@@ -1,6 +1,11 @@
 package notifier
 
 import (
+	"context"
+	"crontab-reminder/internal/model"
+	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -44,4 +49,28 @@ func TestTruncateForTelegram(t *testing.T) {
 			t.Fatalf("truncated length %d exceeds limit %d", n, telegramMaxChars)
 		}
 	})
+}
+
+type telegramTransport func(*http.Request) (*http.Response, error)
+
+func (f telegramTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTelegramFailureRedaction(t *testing.T) {
+	const secret = "synthetic-bot-token"
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{{0, "HTTP connection failed"}, {401, "telegram status: 401"}} {
+		n := NewTelegramNotifier(secret)
+		n.client.Transport = telegramTransport(func(r *http.Request) (*http.Response, error) {
+			if tc.status == 0 {
+				return nil, errors.New("cannot send " + r.URL.String())
+			}
+			return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(secret)), Header: make(http.Header)}, nil
+		})
+		err := n.Send(context.Background(), model.NotificationPayload{}, "1")
+		if err == nil || err.Error() != tc.want {
+			t.Fatal("unexpected public error")
+		}
+	}
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 # Manual, complete-restore backup of kind-reminder:
 #   - data/reminder.db   (SQLite state: jobs, steps, executions)  -- atomic .backup
@@ -11,7 +12,7 @@ set -euo pipefail
 #
 # Run it by hand whenever you want a snapshot. No cron / no scheduled job.
 
-export PATH="/Users/bbwave03/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -25,13 +26,13 @@ REMOTE_DIR="kind-reminder-backup"
 REMOTE_PATH="${REMOTE_NAME}:${REMOTE_DIR}"
 KEEP=10
 
-ALICE="/Users/bbwave03/go/bin/alice"
-ENCIPHERR_BIN="/Users/bbwave03/.local/bin/encipherr"
+ALICE="$HOME/go/bin/alice"
+ENCIPHERR_BIN="$HOME/.local/bin/encipherr"
 
 DATE_STR=$(date +"%Y%m%d_%H%M%S")
 
 # ===== Checks =====
-[[ -f "$DB_FILE" ]]        || { echo "[ERROR] reminder.db not found: $DB_FILE"; exit 1; }
+[[ -f "$DB_FILE" && ! -L "$DB_FILE" && ! -L "${SCRIPT_DIR}/data" ]]        || { echo "[ERROR] reminder.db not found: $DB_FILE"; exit 1; }
 [[ -x "$ALICE" ]]         || { echo "[ERROR] alice not found ($ALICE)"; exit 1; }
 [[ -x "$ENCIPHERR_BIN" ]] || { echo "[ERROR] encipherr not found ($ENCIPHERR_BIN)"; exit 1; }
 command -v rclone  >/dev/null || { echo "[ERROR] rclone not found"; exit 1; }
@@ -48,14 +49,16 @@ sqlite3 "$DB_FILE" ".backup '${PAYLOAD}/reminder.db'"
 [[ -f "${PAYLOAD}/reminder.db" ]] || { echo "[ERROR] sqlite backup failed"; exit 1; }
 
 echo "[INFO] Step2: Collect config / scripts / plist"
-[[ -f "$CONFIG_FILE" ]] && cp "$CONFIG_FILE" "${PAYLOAD}/config.yaml" || echo "[WARN] config.yaml missing, skipped"
-cp "${SCRIPT_DIR}"/*.sh "${PAYLOAD}/scripts/" 2>/dev/null || true
-[[ -f "$PLIST" ]] && cp "$PLIST" "${PAYLOAD}/" || echo "[WARN] plist missing, skipped"
+for file in "$CONFIG_FILE" "$PLIST" "${SCRIPT_DIR}"/*.sh; do
+  [[ ! -L "$file" ]] || { echo "[ERROR] symlink in backup inputs"; exit 1; }
+  [[ -f "$file" ]] || continue
+  if [[ "$file" == *.sh ]]; then cp "$file" "$PAYLOAD/scripts/"; else cp "$file" "$PAYLOAD/"; fi
+done
 echo "[INFO]   bundled: $(cd "$PAYLOAD" && find . -type f | sed 's|^\./||' | tr '\n' ' ')"
 
 echo "[INFO] Step3: Archive"
 ARCHIVE="${WORK}/kind-reminder_${DATE_STR}.tar.gz"
-tar -czf "$ARCHIVE" -C "$WORK" kind-reminder
+COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$WORK" kind-reminder
 
 echo "[INFO] Step4: Encrypt (key from alice/AnB vault)"
 "$ALICE" exec --env ENCIPHERR_KEY='<agent-vault:encipherr-key>' \
@@ -75,7 +78,7 @@ rclone lsf "${REMOTE_PATH}/${BASENAME}" >/dev/null 2>&1 \
 echo "[INFO] Uploaded + verified: ${BASENAME}"
 
 echo "[INFO] Step7: Keep last ${KEEP}"
-FILES=$(rclone lsf "$REMOTE_PATH" --files-only | sort -r)
+FILES=$(rclone lsf "$REMOTE_PATH" --files-only --include "kind-reminder_????????_??????.tar.gz.enc" | sort -r)
 COUNT=$(echo "$FILES" | grep -c . || true)
 if (( COUNT > KEEP )); then
   echo "$FILES" | tail -n +$((KEEP+1)) | while read -r f; do

@@ -86,16 +86,6 @@ func (s *Server) deleteProvider(w http.ResponseWriter, r *http.Request) {
 
 // maskProviderConfig returns a copy with sensitive credential fields redacted.
 func maskProviderConfig(p model.Provider) model.Provider {
-	var cfg map[string]any
-	if err := json.Unmarshal(p.Config, &cfg); err != nil {
-		return p
-	}
-	for _, k := range []string{"bot_token", "pass", "password", "secret", "token"} {
-		if _, ok := cfg[k]; ok {
-			cfg[k] = "***"
-		}
-	}
-	masked, _ := json.Marshal(cfg)
-	p.Config = masked
+	p.Config = maskedConfig(p.Config)
 	return p
 }

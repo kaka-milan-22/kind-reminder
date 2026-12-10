@@ -69,3 +69,19 @@ func TestWebhookExecutorHonorsContextDeadline(t *testing.T) {
 		t.Fatalf("request took %v — context deadline not honored", elapsed)
 	}
 }
+
+func TestWebhookDestinationAndRedirect(t *testing.T) {
+	for _, target := range []string{"file:///tmp/local", "/relative", "http:///missing"} {
+		if r := runWebhook(t, context.Background(), webhookConfig{URL: target}); r.Status != "failed" {
+			t.Fatal("invalid URL accepted")
+		}
+	}
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("cross-origin request received") }))
+	defer dest.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, dest.URL, 307) }))
+	defer proxy.Close()
+	r := runWebhook(t, context.Background(), webhookConfig{URL: proxy.URL + "/sample-secret", Headers: map[string]string{"X-API-Key": "sample-secret"}})
+	if r.Status != "failed" || strings.Contains(r.Error, "sample-secret") {
+		t.Fatal("unsafe redirect or error")
+	}
+}

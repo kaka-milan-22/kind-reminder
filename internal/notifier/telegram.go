@@ -3,11 +3,12 @@ package notifier
 import (
 	"bytes"
 	"context"
+	"crontab-reminder/internal/outbound"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strings"
+
 	"time"
 
 	"crontab-reminder/internal/model"
@@ -39,7 +40,7 @@ type TelegramNotifier struct {
 func NewTelegramNotifier(token string) *TelegramNotifier {
 	return &TelegramNotifier{
 		token: token,
-		client: &http.Client{
+		client: &http.Client{CheckRedirect: outbound.Redirect,
 			Timeout: 5 * time.Second,
 		},
 	}
@@ -54,20 +55,16 @@ func (n *TelegramNotifier) Send(ctx context.Context, payload model.NotificationP
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", n.token)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return errors.New("invalid telegram request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := n.client.Do(req)
 	if err != nil {
-		return err
+		return outbound.Failure(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		if desc := strings.TrimSpace(string(body)); desc != "" {
-			return fmt.Errorf("telegram status: %d: %s", resp.StatusCode, desc)
-		}
 		return fmt.Errorf("telegram status: %d", resp.StatusCode)
 	}
 	return nil

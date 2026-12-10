@@ -1,10 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,11 +24,12 @@ import (
 )
 
 type Server struct {
-	store     *store.Store
-	apiToken  string
-	notifiers notifier.Registry
-	stats     StatsConfig
-	runner    JobRunner
+	store       *store.Store
+	apiToken    string
+	notifiers   notifier.Registry
+	stats       StatsConfig
+	runner      JobRunner
+	manualSlots chan struct{}
 }
 
 type SchedulerStatusProvider interface {
@@ -54,7 +58,11 @@ type StatsConfig struct {
 }
 
 func New(st *store.Store, apiToken string, stats StatsConfig, notifiers notifier.Registry, runner JobRunner) *Server {
-	return &Server{store: st, apiToken: apiToken, stats: stats, notifiers: notifiers, runner: runner}
+	workers := schedulerWorkers(stats.Scheduler)
+	if workers < 1 {
+		workers = 10
+	}
+	return &Server{manualSlots: make(chan struct{}, workers), store: st, apiToken: apiToken, stats: stats, notifiers: notifiers, runner: runner}
 }
 
 func (s *Server) Router() http.Handler {
@@ -67,6 +75,7 @@ func (s *Server) Router() http.Handler {
 	r.Get("/ui", s.uiHandler)
 	r.Group(func(r chi.Router) {
 		r.Use(s.authMiddleware)
+		r.Use(requestLimits(64))
 
 		// Fast routes: pure DB work. Bound by a short timeout so a slow client
 		// or a wedged handler can't hold a connection indefinitely.
@@ -339,13 +348,57 @@ func (s *Server) listExecutions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
-		if auth != "Bearer "+s.apiToken {
+		if s.apiToken == "" || subtle.ConstantTimeCompare([]byte(auth), []byte("Bearer "+s.apiToken)) != 1 {
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// Buffer bounded request bodies before handlers can act on partial JSON.
+func requestLimits(concurrent int) func(http.Handler) http.Handler {
+	slots := make(chan struct{}, concurrent)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			default:
+				writeErr(w, http.StatusTooManyRequests, errors.New("too many requests"))
+				return
+			}
+			if r.Body != nil && r.Body != http.NoBody {
+				limit := int64(1 << 20)
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/trigger") {
+					limit = 64 << 10
+				}
+				body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+				if err != nil {
+					var large *http.MaxBytesError
+					if errors.As(err, &large) {
+						writeErr(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
+					} else {
+						writeErr(w, http.StatusBadRequest, errors.New("could not read request body"))
+					}
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func (s *Server) reserveExecution(w http.ResponseWriter) bool {
+	select {
+	case s.manualSlots <- struct{}{}:
+		return true
+	default:
+		writeErr(w, http.StatusTooManyRequests, errors.New("manual execution capacity reached"))
+		return false
+	}
 }
 
 // --- Validation ---
@@ -407,5 +460,23 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, err error) {
+	if code >= 500 {
+		err = errors.New(http.StatusText(code))
+	}
 	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+func maskedConfig(raw json.RawMessage) json.RawMessage {
+	var cfg map[string]any
+	if json.Unmarshal(raw, &cfg) != nil || cfg == nil {
+		return json.RawMessage("{}")
+	}
+	for key := range cfg {
+		switch strings.ToLower(key) {
+		case "bot_token", "pass", "password", "smtp_pass", "secret", "token", "authorization", "headers", "url", "base_url":
+			cfg[key] = "***"
+		}
+	}
+	masked, _ := json.Marshal(cfg)
+	return masked
 }

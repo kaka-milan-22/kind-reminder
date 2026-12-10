@@ -716,25 +716,29 @@ webhook:
 
 ## Docker 部署
 
-```yaml
-# docker-compose.yml
-services:
-  app:
-    build: .
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./data:/app/data          # SQLite + 执行日志
-      - ./scripts:/app/scripts    # Shell 脚本
-    env_file:
-      - .env
-```
+Compose 从本仓库的 Dockerfile 构建。对新部署，可以直接以宿主数据目录的 UID/GID 启动服务。
 
 ```bash
 mkdir -p data scripts
+chmod 700 data
 cp config.yaml.example config.yaml
-docker compose up -d --build
+chmod 600 config.yaml
+REMINDER_USER="$(id -u):$(id -g)" docker compose up -d --build
 ```
+
+旧部署默认沿用容器 UID 0，以兼容已有 SQLite、WAL 和脚本的所有权。切换 UID 前，确认服务账户可读配置、可写整个 data 目录，并按任务需要授权 scripts。仅需读取脚本时可将该 mount 设为 `:ro`。应用仅监听 8080，无需 Linux capabilities；只运行普通任务的部署可在 Compose override 中设置 `cap_drop: [ALL]`。默认开启 no-new-privileges 和 256 个 PID 的上限，CPU 和内存限额按任务负载配置。Base image 固定 multi-arch digest，apk 安装仍依赖 Alpine 仓库。
+
+### Security boundaries
+
+同一个 Bearer Token 赋予完整 operator 权限，包括创建任务、覆盖 script、手动 trigger 和读取执行结果。/health 和静态 /ui 公开，Dashboard 读取数据时仍需 Token。仅在受信任的 origin 通过 TLS 使用 Dashboard；浏览器会在该 origin 的 localStorage 保存 Token。
+
+每个实例最多同时处理 64 个已认证请求；手动 execution 与 cron worker 分开计数，手动并发上限取 WORKERS。满载返回 429。普通请求 body 上限为 1 MiB，trigger 为 64 KiB，超限返回 413。保留长任务同步响应，Header / Read / Idle timeout 分别为 10 / 30 / 60 秒。
+
+Shell 以服务用户运行，script 是 operator 明确提交的程序，服务不会将任务标题、模板或其他 step 的输出插入 shell script。Timeout 会终止同一 process group 的子进程；主动脱离该 group 的程序需要宿主级隔离。stdout / stderr 各保留 64 KiB，结果写入 SQLite。请避免将 Credential 输出到结果里。默认继承 PATH、HOME、USER、LOGNAME、SHELL、LANG、LC_ALL、LC_CTYPE、TZ 和临时目录变量；需要自定义环境变量的任务可在服务环境中设置逗号分隔的 SHELL_ENV_ALLOWLIST。此限制降低意外继承，Shell 仍具有服务账户的文件和网络权限。
+
+Webhook 接受 operator 指定的 HTTP(S) 地址，包括 localhost 和内网服务。Redirect 仅允许同 scheme、同 host 和端口；跨 origin 的 endpoint 请填写最终 URL。执行器读取最多 8 KiB 响应。DNS 解析和 Cloud Metadata 访问受服务账户所在网络控制；同一 operator 也能经 Shell 访问网络。需要限制目标时应在容器或宿主 egress 层控制实际目的地址，并覆盖代理和 IPv6 路径。SMTP 有 Credential 时要求经过证书验证的 STARTTLS 和 AUTH，无 Credential 的内部 relay 可继续使用。
+
+macOS PLIST 是用户显式安装到 ~/Library/LaunchAgents 的服务定义，RunAtLoad / KeepAlive 管理单实例，alice exec 注入 Credential。restart.sh 使用当前 GUI 用户的 launchctl，无需 sudo。backup_state.sh 先复制 SQLite、配置、脚本和 PLIST 到私有临时目录，再加密上传；原始文件、解密后的 Restore 目录和 SQLite 中的 provider config 都可能含明文。restore.sh 需要 Python 3，仅展开到新建的私有目录供人工检查，普通文件权限为 0600，可执行脚本为 0700。人工恢复前停服、保留原状态并检查目标路径、文件所有者及 SQLite WAL；复核脚本与 PLIST 后再启动服务。完成后移除解密目录。
 
 ---
 

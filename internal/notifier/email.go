@@ -29,6 +29,9 @@ func NewEmailNotifier(cfg EmailConfig) *EmailNotifier {
 }
 
 func (n *EmailNotifier) Send(ctx context.Context, payload model.NotificationPayload, target string) error {
+	if strings.ContainsAny(payload.Title+n.cfg.From+target, "\r\n") {
+		return fmt.Errorf("invalid email header")
+	}
 	addr := fmt.Sprintf("%s:%d", n.cfg.Host, n.cfg.Port)
 	auth := smtp.PlainAuth("", n.cfg.User, n.cfg.Pass, n.cfg.Host)
 	resolution := inspectSMTPResolution(ctx, n.cfg.Host)
@@ -65,9 +68,15 @@ func (n *EmailNotifier) Send(ctx context.Context, payload model.NotificationPayl
 		}
 	}
 
-	if ok, _ := client.Extension("AUTH"); ok {
+	if n.cfg.User != "" || n.cfg.Pass != "" {
+		if _, secure := client.TLSConnectionState(); !secure {
+			return fmt.Errorf("SMTP credentials require TLS")
+		}
+		if ok, _ := client.Extension("AUTH"); !ok {
+			return fmt.Errorf("SMTP AUTH unavailable")
+		}
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("smtp AUTH %s as %q: %w", addr, n.cfg.User, err)
+			return fmt.Errorf("SMTP authentication failed")
 		}
 	}
 

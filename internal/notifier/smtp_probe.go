@@ -80,14 +80,17 @@ func ProbeSMTP(ctx context.Context, cfg EmailConfig, target string) model.SMTPDi
 	}
 
 	if cfg.User != "" || cfg.Pass != "" {
+		if _, secure := client.TLSConnectionState(); !secure {
+			return finishSMTPDiagnostic(diag, "auth", errors.New("SMTP credentials require TLS"))
+		}
 		if ok, _ := client.Extension("AUTH"); ok {
 			auth := smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
 			if err := client.Auth(auth); err != nil {
-				return finishSMTPDiagnostic(diag, "auth", err)
+				return finishSMTPDiagnostic(diag, "auth", errors.New("SMTP authentication failed"))
 			}
 			recordSMTPStage(&diag, "auth", true, "SMTP AUTH succeeded", nil)
 		} else {
-			recordSMTPStage(&diag, "auth", true, "server does not advertise AUTH", nil)
+			return finishSMTPDiagnostic(diag, "auth", errors.New("SMTP AUTH unavailable"))
 		}
 	} else {
 		recordSMTPStage(&diag, "auth", true, "skipped because user/pass is empty", nil)

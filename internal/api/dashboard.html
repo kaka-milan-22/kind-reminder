@@ -183,7 +183,7 @@ async function api(method, path, body) {
   return data;
 }
 function esc(s) { return String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
-function fmt(t) { if (!t) return ""; const d = new Date(t); return isNaN(d) ? t : d.toLocaleString(); }
+function fmt(t) { if (!t) return ""; const d = new Date(t); return isNaN(d) ? "" : d.toLocaleString(); }
 function dur(a, b) { if (!a || !b) return ""; const ms = new Date(b) - new Date(a); return (ms / 1000).toFixed(1) + "s"; }
 
 async function loadAll() { loadStats(); loadChannels(); await loadJobs(); loadExecs(); }
@@ -226,23 +226,33 @@ async function loadJobs() {
     const jobs = await api("GET", "/jobs");
     jobTitles = Object.fromEntries(jobs.map(j => [j.id, j.title]));
     if (!jobs.length) { tb.innerHTML = '<tr><td class="empty">No jobs.</td></tr>'; return; }
-    tb.innerHTML = `<tr><th>Title</th><th>Cron</th><th>TZ</th><th>Next run</th><th>On</th><th></th></tr>` +
-      jobs.map(j => `<tr>
-        <td><span style="cursor:pointer; border-bottom:1px dotted var(--faint)" title="View / edit"
-            onclick="editJob('${j.id}')">${esc(j.title)}</span>
-          <div class="faint mono" style="font-size:11px">${esc(j.id)}</div></td>
-        <td class="mono">${esc(j.cron)}</td>
-        <td class="muted">${esc(j.timezone)}</td>
-        <td class="muted mono" style="font-size:12px">${fmt(j.next_run_at)}</td>
-        <td><label class="toggle"><input type="checkbox" ${j.enabled ? "checked" : ""}
-            onchange="toggleJob('${j.id}', this.checked)"><span></span></label></td>
-        <td class="row" style="gap:6px">
-          <button class="sm" onclick="trigger('${j.id}', '${esc(j.title)}')">▶ Trigger</button>
-          <button class="sm" onclick="editJob('${j.id}')" title="View / edit">✎ Edit</button>
-          <button class="sm" onclick="delJob('${j.id}', '${esc(j.title)}')" title="Delete job">✕</button>
-        </td>
-      </tr>`).join("");
+    tb.innerHTML = '<tr><th>Title</th><th>Cron</th><th>TZ</th><th>Next run</th><th>On</th><th></th></tr>';
+    for (const job of jobs) appendJob(tb, job);
   } catch (e) { tb.innerHTML = `<tr><td class="empty">${esc(e.message)}</td></tr>`; }
+}
+
+function appendJob(table, job) {
+  const row = table.insertRow();
+  function button(cell, label, title, action) {
+    const b = document.createElement("button");
+    b.className = "sm"; b.textContent = label; b.title = title;
+    b.addEventListener("click", action); cell.append(b);
+  }
+  const title = row.insertCell();
+  button(title, job.title, "View / edit", () => editJob(job.id));
+  const id = document.createElement("div");
+  id.className = "faint mono"; id.textContent = job.id; title.append(id);
+  for (const value of [job.cron, job.timezone, fmt(job.next_run_at)]) {
+    row.insertCell().textContent = value;
+  }
+  const label = document.createElement("label"); label.className = "toggle";
+  const input = document.createElement("input"); input.type = "checkbox"; input.checked = job.enabled;
+  input.addEventListener("change", () => toggleJob(job.id, input.checked));
+  label.append(input, document.createElement("span")); row.insertCell().append(label);
+  const actions = row.insertCell(); actions.className = "row";
+  button(actions, "▶ Trigger", "Trigger job", () => trigger(job.id, job.title));
+  button(actions, "✎ Edit", "View / edit", () => editJob(job.id));
+  button(actions, "✕", "Delete job", () => delJob(job.id, job.title));
 }
 
 async function toggleJob(id, enabled) {

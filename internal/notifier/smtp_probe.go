@@ -53,6 +53,8 @@ func ProbeSMTP(ctx context.Context, cfg EmailConfig, target string) model.SMTPDi
 		return finishSMTPDiagnostic(diag, "tcp_connect", annotateSMTPError(err, resolution))
 	}
 	_ = conn.SetDeadline(smtpDeadline(ctx))
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	recordSMTPStage(&diag, "tcp_connect", true, "connected to "+addr, nil)
 
 	client, err := smtp.NewClient(conn, cfg.Host)

@@ -25,6 +25,7 @@ type Config struct {
 	QueueConfig QueueConfig
 
 	SchedulerMaxLateness time.Duration
+	HistoryRetention     time.Duration
 
 	Webhook WebhookConfig
 
@@ -57,6 +58,13 @@ func Load() (Config, error) {
 	}
 
 	applyEnv(&cfg)
+	if value := os.Getenv("HISTORY_RETENTION"); value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil || d < 0 {
+			return Config{}, fmt.Errorf("invalid HISTORY_RETENTION")
+		}
+		cfg.HistoryRetention = d
+	}
 
 	if cfg.APIToken == "" {
 		return Config{}, fmt.Errorf("API_TOKEN is required (or set api_token in YAML)")
@@ -194,6 +202,13 @@ func applyYAMLFile(cfg *Config, path string) error {
 	}
 	if v, ok := parseInt(flat["smtp.port"]); ok && v > 0 {
 		cfg.SMTPPort = v
+	}
+	if value := flat["history.retention"]; value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid history.retention")
+		}
+		cfg.HistoryRetention = d
 	}
 	if v, ok := parseDuration(flat["scheduler.max_lateness"]); ok {
 		cfg.SchedulerMaxLateness = v

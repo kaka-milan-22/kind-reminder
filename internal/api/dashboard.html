@@ -8,11 +8,14 @@
 <style>
   :root {
     --bg: #16181c; --panel: #1b1d22; --panel2: #1f2228; --border: #2a2d33;
-    --text: #e4e4e2; --muted: #8b8d92; --faint: #5f6168;
+    --text: #e4e4e2; --muted: #a0a4ac; --faint: #898f99;
     --accent: #6b9bd1; --ok: #6fae6f; --fail: #cf7d7d; --warn: #c9a86a;
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
+  :root { color-scheme: dark; accent-color: var(--accent); }
+  [hidden] { display: none !important; }
+  :focus-visible, .toggle input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
   body {
     margin: 0; background: var(--bg); color: var(--text);
     font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -64,18 +67,66 @@
   .exec summary:hover { background: var(--panel); }
   .exec .body { padding: 4px 16px 14px; }
   .toggle { display: inline-block; position: relative; width: 40px; height: 22px; vertical-align: middle; }
-  .toggle input { display: none; }
+  .toggle input { position: absolute; opacity: 0; }
+  .toggle { cursor: pointer; }
   .toggle span { position: absolute; inset: 0; background: #3a3e46; border: 1px solid #565b64;
         border-radius: 999px; transition: .15s; }
   .toggle span::after { content: ""; position: absolute; width: 14px; height: 14px; border-radius: 50%;
         background: #c9ccd1; top: 3px; left: 3px; transition: .15s; }
   .toggle input:checked + span { background: var(--ok); border-color: var(--ok); }
-  .toggle input:checked + span::after { transform: translateX(18px); background: #fff; }
+  .toggle input:checked + span::after { transform: translateX(18px); background: var(--text); }
   #toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
            background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
            padding: 10px 16px; opacity: 0; transition: .2s; pointer-events: none; max-width: 80vw; }
   #toast.show { opacity: 1; }
   .empty { color: var(--faint); padding: 18px 10px; }
+  #newJob { scroll-margin-top: 88px; }
+  #newJob, #jobs, .exec, #toast { overflow-wrap: anywhere; }
+  #jobFields { margin: 0; padding: 0; border: 0; min-width: 0; }
+  .fields, .policies { display: grid; gap: 12px; }
+  .fields { grid-template-columns: 2fr 1fr 1fr auto; align-items: end; margin-bottom: 10px; }
+  .field { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 13px; }
+  .field input { min-width: 0; width: 100%; }
+  .check { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; padding: 6px 0; }
+  .check input { margin: 0; width: 16px; height: 16px; flex: none; }
+  .policies { grid-template-columns: 1fr 1fr; margin: 10px 0; }
+  .policy { border-block: 1px solid var(--border); min-width: 0; padding: 5px 0; }
+  .policy > .check { font-weight: 600; }
+  .policy .fields { grid-template-columns: 1fr 1fr; margin-top: 6px; }
+  .policy .hint, .monitor { font-size: 12.5px; color: var(--muted); }
+  .channels { display: flex; flex-wrap: wrap; gap: 0 16px; max-height: 112px; overflow: auto; }
+  .channels .check { min-width: 0; font-family: var(--mono); font-size: 12.5px; }
+  [aria-invalid="true"] { outline: 1px solid var(--fail); outline-offset: 1px; }
+  #njStatus:not(:empty) { margin-top: 12px; line-height: 1.7; font-size: 13px; }
+  #njStatus button { text-align: left; border: none; padding: 1px 0; background: none; color: var(--fail); text-decoration: underline; }
+  #jobs button { max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+  #jobs td:first-child { max-width: 260px; }
+  #jobs td:last-child { white-space: nowrap; }
+  #jobs td:last-child button + button { margin-left: 5px; }
+  #jobs .monitor { margin-top: 3px; }
+  #jobs .reason { margin-top: 4px; font-size: 12px; max-width: 16ch; }
+  #execJob { width: min(280px, 65vw); }
+  @media (max-width: 970px) {
+    #jobs, #jobs tbody { display: block; }
+    #jobs tr:first-child:has(th) { display: none; }
+    #jobs tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 10px; gap: 8px; border-bottom: 1px solid var(--border); }
+    #jobs td { border: none; padding: 0; }
+    #jobs td:first-child, #jobs td:last-child, #jobs .empty { grid-column: 1 / -1; max-width: none; }
+    #jobs td[data-label]::before { content: attr(data-label); display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+    .fields { grid-template-columns: 1fr 1fr; }
+    .exec summary { gap: 8px; flex-wrap: wrap; }
+  }
+  @media (max-width: 700px) {
+    body { padding-inline: 12px; }
+    header { flex-wrap: wrap; gap: 8px; padding-top: 10px; }
+    header .grow { flex-basis: 100%; height: 0; }
+    #token { min-width: 0; flex: 1; }
+    .fields, .policies { grid-template-columns: 1fr; gap: 6px; }
+    .policy .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #newJob { scroll-margin-top: 130px; }
+    .exec summary .faint:last-child { flex-basis: 100%; }
+    .chip { padding: 5px 9px; font-size: 13px; }
+  }
 </style>
 </head>
 <body>
@@ -97,18 +148,54 @@
     <b id="njMode">New job</b>
     <span class="faint mono" id="njId" style="font-size:11px"></span>
   </div>
-  <div class="row" style="margin-bottom:8px">
-    <input id="njTitle" placeholder="title" style="flex:2; min-width:160px">
-    <input id="njCron" placeholder="cron e.g. 0 */6 * * *" style="flex:1; min-width:140px" class="mono">
-    <input id="njTz" placeholder="timezone" value="Asia/Kuala_Lumpur" style="flex:1; min-width:140px">
-    <label class="row" style="gap:6px"><input type="checkbox" id="njEnabled" checked style="width:auto"> enabled</label>
+  <fieldset id="jobFields">
+  <div class="fields">
+    <label class="field">Title<input id="njTitle" placeholder="Job title"></label>
+    <label class="field">Cron<input id="njCron" placeholder="0 */6 * * *" class="mono"></label>
+    <label class="field">Timezone<input id="njTz" value="Asia/Kuala_Lumpur"></label>
+    <label class="check"><input type="checkbox" id="njEnabled" checked>Enabled</label>
   </div>
-  <textarea id="njSteps" rows="10"></textarea>
+  <label class="field">Steps (JSON)<textarea id="njSteps" rows="10" spellcheck="false"></textarea></label>
+  <div class="policies">
+    <div class="policy">
+      <label class="check"><input type="checkbox" id="njWatchdog" aria-controls="watchdogFields">Watchdog</label>
+      <div id="watchdogFields" hidden>
+        <div class="hint">Checks every 5 minutes, even when disabled. Skips schedules with gaps of 5 minutes or less.</div>
+        <div class="fields">
+          <label class="field">Max success interval<input id="njInterval" placeholder="e.g. 24h"></label>
+        </div>
+        <div class="hint" id="wdLabel">Channels</div>
+        <div id="njChannels" class="channels" tabindex="-1" role="group" aria-labelledby="wdLabel"></div>
+      </div>
+    </div>
+    <div class="policy">
+      <label class="check"><input type="checkbox" id="njPolicy" aria-controls="policyFields">Failure Policy</label>
+      <div id="policyFields" hidden>
+        <div class="hint">Counts consecutive failed runs, including manual triggers.</div>
+        <div class="fields">
+          <label class="field">Failure threshold<input type="number" min="1" step="1" id="njThreshold" aria-describedby="njThresholdHint"></label>
+          <label class="field">Cooldown<input id="njCooldown" placeholder="1h (default)"></label>
+        </div>
+        <div class="s-running" id="njThresholdHint" hidden>
+          The stored threshold exceeds the safe integer range. Leave the policy unchanged to keep it.
+          Enter a threshold from 1 to 9007199254740991 to validate or update the policy.
+        </div>
+        <div class="hint" id="fpLabel">Alert channels</div>
+        <div id="njAlerts" class="channels" tabindex="-1" role="group" aria-labelledby="fpLabel"></div>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="njRecovery">Notify on recovery</label>
+          <label class="check"><input type="checkbox" id="njAutoDisable">Auto-disable job</label>
+        </div>
+      </div>
+    </div>
+  </div>
   <div class="row" style="margin-top:10px">
     <button class="primary" id="njSave" onclick="submitJob()">Create</button>
+    <button id="njValidate" onclick="validateJob()">Validate</button>
     <button class="sm" onclick="closeJobForm()">Cancel</button>
-    <span class="muted" id="njStatus"></span>
   </div>
+  </fieldset>
+  <div id="njStatus" role="status" aria-live="polite"></div>
 </div>
 <div class="card" style="padding:0; overflow:hidden">
   <table id="jobs"><tbody><tr><td class="empty">—</td></tr></tbody></table>
@@ -117,6 +204,10 @@
 <h2>Recent executions</h2>
 <div class="row" style="margin-bottom:8px; justify-content:space-between">
   <div class="row" style="gap:14px">
+    <label class="row muted" style="font-size:12.5px; gap:6px">
+      job
+      <select id="execJob" onchange="resetExecs()"><option value="">All jobs</option></select>
+    </label>
     <label class="row muted" style="font-size:12.5px">
       <input type="checkbox" id="incAdhoc" onchange="resetExecs()" style="width:auto"> include ad-hoc (/send)
     </label>
@@ -182,19 +273,52 @@ async function api(method, path, body) {
   if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));
   return data;
 }
-function esc(s) { return String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 function fmt(t) { if (!t) return ""; const d = new Date(t); return isNaN(d) ? "" : d.toLocaleString(); }
 function dur(a, b) { if (!a || !b) return ""; const ms = new Date(b) - new Date(a); return (ms / 1000).toFixed(1) + "s"; }
 
 async function loadAll() { loadStats(); loadChannels(); await loadJobs(); loadExecs(); }
 
+let channelIDs = [];
+function selectedChannels(container) {
+  return Array.from(container.querySelectorAll("input:checked"), box => box.value);
+}
+
+// Keep existing IDs in their original order even if the channel list arrives
+// late, a recipient has been deleted, or its ID contains punctuation.
+function fillChannels(container, selected) {
+  const chosen = new Set(selected);
+  const available = new Set(channelIDs);
+  container.replaceChildren();
+  for (const id of new Set([...selected, ...channelIDs])) {
+    const label = document.createElement("label");
+    label.className = "check";
+    const box = document.createElement("input");
+    box.type = "checkbox"; box.value = id; box.checked = chosen.has(id);
+    label.append(box, available.has(id) ? id : id + " (unavailable)");
+    container.append(label);
+  }
+  if (!container.children.length) container.textContent = "No channels available.";
+}
+
+let channelsRequest = 0;
 async function loadChannels() {
+  const request = ++channelsRequest;
   try {
     const ch = await api("GET", "/channels");
+    if (request !== channelsRequest) return;
+    channelIDs = ch.map(c => c.id);
     $("#chanHint").textContent = ch.length
       ? "· channels: " + ch.map(c => c.id + " (" + c.type + ")").join(", ")
       : "· no channels configured";
-  } catch { $("#chanHint").textContent = ""; }
+  } catch {
+    if (request !== channelsRequest) return;
+    channelIDs = [];
+    $("#chanHint").textContent = "Channels unavailable.";
+  }
+  for (const container of [$("#njChannels"), $("#njAlerts")]) {
+    fillChannels(container, selectedChannels(container));
+  }
 }
 
 async function loadStats() {
@@ -205,13 +329,13 @@ async function loadStats() {
     const d = (ok) => `<span class="dot ${ok ? "ok" : "fail"}"></span>`;
     el.innerHTML = [
       `<span class="chip">${d(s.scheduler_running)}scheduler</span>`,
-      `<span class="chip">jobs <b>${s.jobs_total}</b></span>`,
-      `<span class="chip">queue <b>${s.queue_size}</b>/<span class="muted">${s.workers}w · ${esc(s.queue_type)}</span></span>`,
-      `<span class="chip">rate <b>${s.rate_limit_per_sec || "∞"}</b>/s</span>`,
+      `<span class="chip">jobs <b>${esc(s.jobs_total)}</b></span>`,
+      `<span class="chip">queue <b>${esc(s.queue_size)}</b>/<span class="muted">${esc(s.workers)}w · ${esc(s.queue_type)}</span></span>`,
+      `<span class="chip">rate <b>${esc(s.rate_limit_per_sec || "∞")}</b>/s</span>`,
       `<span class="chip">${d(s.telegram_ok)}telegram</span>`,
       `<span class="chip">${d(s.smtp_ok)}smtp</span>`,
       `<span class="chip">${d(s.webhook_ok)}webhook</span>`,
-      `<span class="chip">fail/1h <b style="color:${s.failures_last_hour ? "var(--fail)" : "inherit"}">${s.failures_last_hour}</b></span>`,
+      `<span class="chip">fail/1h <b style="color:${s.failures_last_hour ? "var(--fail)" : "inherit"}">${esc(s.failures_last_hour)}</b></span>`,
       `<span class="chip muted">last ${fmt(s.last_execution_at) || "—"}</span>`,
     ].join("");
   } catch (e) {
@@ -220,15 +344,41 @@ async function loadStats() {
   }
 }
 
+function jobFilter(jobs) {
+  const filter = $("#execJob");
+  const previous = filter.value;
+  const all = document.createElement("option");
+  all.value = ""; all.textContent = "All jobs";
+  filter.replaceChildren(all);
+  for (const job of jobs) {
+    const option = document.createElement("option");
+    option.value = job.id;
+    option.textContent = job.title + " · " + job.id;
+    filter.append(option);
+  }
+  if (previous && !jobs.some(job => job.id === previous)) {
+    filter.value = "";
+    resetExecs();
+  } else {
+    filter.value = previous;
+  }
+}
+
+let jobsRequest = 0;
 async function loadJobs() {
   const tb = $("#jobs").querySelector("tbody");
+  const request = ++jobsRequest;
   try {
     const jobs = await api("GET", "/jobs");
+    if (request !== jobsRequest) return;
     jobTitles = Object.fromEntries(jobs.map(j => [j.id, j.title]));
+    jobFilter(jobs);
     if (!jobs.length) { tb.innerHTML = '<tr><td class="empty">No jobs.</td></tr>'; return; }
-    tb.innerHTML = '<tr><th>Title</th><th>Cron</th><th>TZ</th><th>Next run</th><th>On</th><th></th></tr>';
+    tb.innerHTML = '<tr><th>Title</th><th>Schedule</th><th>Next run</th><th>Monitoring</th><th>Enabled</th><th>Actions</th></tr>';
     for (const job of jobs) appendJob(tb, job);
-  } catch (e) { tb.innerHTML = `<tr><td class="empty">${esc(e.message)}</td></tr>`; }
+  } catch (e) {
+    if (request === jobsRequest) tb.innerHTML = `<tr><td class="empty">${esc(e.message)}</td></tr>`;
+  }
 }
 
 function appendJob(table, job) {
@@ -238,25 +388,52 @@ function appendJob(table, job) {
     b.className = "sm"; b.textContent = label; b.title = title;
     b.addEventListener("click", action); cell.append(b);
   }
+  function cell(name) {
+    const el = row.insertCell();
+    el.setAttribute("data-label", name);
+    return el;
+  }
+  function line(parent, text, style) {
+    const el = document.createElement("div");
+    el.className = style; el.textContent = text; parent.append(el);
+  }
   const title = row.insertCell();
   button(title, job.title, "View / edit", () => editJob(job.id));
-  const id = document.createElement("div");
-  id.className = "faint mono"; id.textContent = job.id; title.append(id);
-  for (const value of [job.cron, job.timezone, fmt(job.next_run_at)]) {
-    row.insertCell().textContent = value;
+  line(title, job.id, "faint mono");
+  const schedule = cell("Schedule");
+  line(schedule, job.cron, "mono");
+  line(schedule, job.timezone, "monitor");
+  cell("Next run").textContent = job.enabled ? fmt(job.next_run_at) || "—" : "Paused";
+  const monitor = cell("Monitoring"), state = job.monitoring;
+  if (state) {
+    const count = state.consecutive_failures;
+    if (!job.failure_policy && count === 0) line(monitor, "Failure Policy off", "muted");
+    else line(monitor, count + " consecutive failure" + (count === 1 ? "" : "s"), count ? "s-failed" : "");
+    line(monitor, "Last success · " + (fmt(state.last_success_at) || "None recorded"), "monitor");
+  } else {
+    monitor.textContent = "Unavailable";
   }
   const label = document.createElement("label"); label.className = "toggle";
   const input = document.createElement("input"); input.type = "checkbox"; input.checked = job.enabled;
+  input.setAttribute("aria-label", "Enable " + job.title);
   input.addEventListener("change", () => toggleJob(job.id, input.checked));
-  label.append(input, document.createElement("span")); row.insertCell().append(label);
-  const actions = row.insertCell(); actions.className = "row";
+  const enabled = cell("Enabled");
+  label.append(input, document.createElement("span")); enabled.append(label);
+  if (!job.enabled) {
+    const reason = state?.disabled_reason;
+    if (reason === "failure_policy") line(enabled, "Auto-disabled by Failure Policy", "reason s-running");
+    else if (reason === "manual") line(enabled, "Manually disabled", "reason muted");
+    else if (reason === "created_disabled") line(enabled, "Created disabled", "reason muted");
+    else line(enabled, "Reason unknown", "reason muted");
+  }
+  const actions = row.insertCell();
   button(actions, "▶ Trigger", "Trigger job", () => trigger(job.id, job.title));
   button(actions, "✎ Edit", "View / edit", () => editJob(job.id));
   button(actions, "✕", "Delete job", () => delJob(job.id, job.title));
 }
 
 async function toggleJob(id, enabled) {
-  try { await api("PATCH", "/jobs/" + id, { enabled }); toast((enabled ? "Enabled" : "Disabled")); loadJobs(); }
+  try { await api("PATCH", "/jobs/" + encodeURIComponent(id), { enabled }); toast((enabled ? "Enabled" : "Disabled")); loadJobs(); }
   catch (e) { toast(e.message, true); loadJobs(); }
 }
 
@@ -266,97 +443,290 @@ const NEW_JOB_STEPS = JSON.stringify([
     continue_on_error: false }
 ], null, 2);
 
-let editingJobId = null;  // null = create mode; otherwise PATCH this job
+let editor = null;
+let draftVersion = 0, editRequest = 0;
 
-function openJobForm() { $("#newJob").style.display = "block"; $("#newJob").scrollIntoView({block: "nearest"}); }
-function closeJobForm() { $("#newJob").style.display = "none"; $("#njStatus").textContent = ""; }
-
-// Create mode: empty form with a steps template.
-function toggleNewJob() {
-  if ($("#newJob").style.display !== "none" && editingJobId === null) { closeJobForm(); return; }
-  editingJobId = null;
-  $("#njMode").textContent = "New job"; $("#njId").textContent = ""; $("#njSave").textContent = "Create";
-  $("#njTitle").value = ""; $("#njCron").value = ""; $("#njTz").value = "Asia/Kuala_Lumpur";
-  $("#njEnabled").checked = true; $("#njSteps").value = NEW_JOB_STEPS;
-  openJobForm();
+function clearJobResult() {
+  draftVersion++;
+  $("#njValidate").disabled = false;
+  $("#njStatus").replaceChildren();
+  for (const el of $("#jobFields").querySelectorAll("[aria-invalid]")) el.removeAttribute("aria-invalid");
 }
 
-// Edit / detail: load the job and fill the form; Save will PATCH it.
-async function editJob(id) {
+function showPolicies() {
+  $("#watchdogFields").hidden = !$("#njWatchdog").checked;
+  $("#policyFields").hidden = !$("#njPolicy").checked;
+}
+
+function draftChanged() {
+  editRequest++;
+  showPolicies();
+  clearJobResult();
+}
+
+$("#jobFields").addEventListener("input", draftChanged);
+$("#jobFields").addEventListener("change", draftChanged);
+
+function closeJobForm() {
+  editRequest++;
+  clearJobResult();
+  $("#jobFields").disabled = false;
+  $("#newJob").style.display = "none";
+  editor = null;
+}
+
+function openJobForm(job) {
+  // Never expose a partially filled form with another job's comparison baseline.
+  closeJobForm();
   try {
-    const j = await api("GET", "/jobs/" + id);
-    editingJobId = id;
-    $("#njMode").textContent = "Edit job"; $("#njId").textContent = id; $("#njSave").textContent = "Save changes";
-    $("#njTitle").value = j.title || ""; $("#njCron").value = j.cron || "";
-    $("#njTz").value = j.timezone || ""; $("#njEnabled").checked = !!j.enabled;
-    // Strip server-only fields so the editable steps match the request shape.
-    const steps = (j.steps || []).map(s => ({
-      step_id: s.step_id, order_index: s.order_index, type: s.type,
-      config: s.config, timeout: s.timeout, retry: s.retry, continue_on_error: s.continue_on_error,
-    }));
-    $("#njSteps").value = JSON.stringify(steps, null, 2);
-    openJobForm();
-  } catch (e) { toast(e.message, true); }
+    fillJobForm(job);
+    editor = {id: job?.id ?? null, original: job ? jobDraft() : null};
+  } catch (e) {
+    toast("Could not open job. " + e.message, true);
+    return;
+  }
+  $("#newJob").style.display = "block";
+  $("#newJob").scrollIntoView({block: "start"});
 }
 
-async function submitJob() {
-  const st = $("#njStatus"); st.textContent = "";
+function fillJobForm(job) {
+  $("#njMode").textContent = job ? "Edit job" : "New job";
+  $("#njId").textContent = job?.id ?? "";
+  $("#njSave").textContent = job ? "Save changes" : "Create";
+  $("#njTitle").value = job?.title ?? "";
+  $("#njCron").value = job?.cron ?? "";
+  $("#njTz").value = job?.timezone ?? "Asia/Kuala_Lumpur";
+  $("#njEnabled").checked = job ? job.enabled : true;
+  // Server IDs and the read-only monitoring projection never enter the draft.
+  $("#njSteps").value = job ? JSON.stringify((job.steps || []).map(s => ({
+    step_id: s.step_id, order_index: s.order_index, type: s.type,
+    config: s.config, timeout: s.timeout, retry: s.retry, continue_on_error: s.continue_on_error,
+  })), null, 2) : NEW_JOB_STEPS;
+  const w = job?.watchdog, p = job?.failure_policy;
+  $("#njWatchdog").checked = !!w;
+  $("#njInterval").value = w?.max_success_interval ?? "";
+  fillChannels($("#njChannels"), w?.channels || []);
+  $("#njPolicy").checked = !!p;
+  // JSON.parse may already have rounded a stored Go int. Never display or
+  // transmit that approximation. Blank represents an untouched unsafe value.
+  const unsafe = !!p && !Number.isSafeInteger(p.consecutive_failures);
+  $("#njThresholdHint").hidden = !unsafe;
+  $("#njThreshold").value = unsafe ? "" : p?.consecutive_failures ?? 3;
+  $("#njCooldown").value = p?.cooldown ?? "";
+  fillChannels($("#njAlerts"), p?.alert_channels || []);
+  $("#njRecovery").checked = !!p?.notify_on_recovery;
+  $("#njAutoDisable").checked = !!p?.auto_disable;
+  showPolicies();
+}
+
+function toggleNewJob() {
+  if (editor?.id === null) closeJobForm();
+  else openJobForm();
+}
+
+async function editJob(id) {
+  const request = ++editRequest;
+  try {
+    const job = await api("GET", "/jobs/" + encodeURIComponent(id));
+    if (request !== editRequest) return;
+    if (job?.id !== id) throw new Error("Unexpected job ID");
+    openJobForm(job);
+  } catch (e) { if (request === editRequest) toast(e.message, true); }
+}
+
+function jobDraft() {
   let steps;
   try { steps = JSON.parse($("#njSteps").value); }
-  catch (e) { toast("steps JSON: " + e.message, true); return; }
-  const body = {
+  catch (e) { throw new Error("steps JSON: " + e.message); }
+  if (!Array.isArray(steps)) throw new Error("steps must be a JSON array");
+  const cooldown = $("#njCooldown").value.trim();
+  const threshold = $("#njThreshold").value;
+  return {
     title: $("#njTitle").value.trim(),
     cron: $("#njCron").value.trim(),
     timezone: $("#njTz").value.trim(),
     enabled: $("#njEnabled").checked,
     steps,
+    watchdog: $("#njWatchdog").checked ? {
+      max_success_interval: $("#njInterval").value.trim(),
+      channels: selectedChannels($("#njChannels")),
+    } : null,
+    failure_policy: $("#njPolicy").checked ? {
+      consecutive_failures: threshold === "" ? null : Number(threshold),
+      alert_channels: selectedChannels($("#njAlerts")),
+      ...(cooldown ? {cooldown} : {}),
+      notify_on_recovery: $("#njRecovery").checked,
+      auto_disable: $("#njAutoDisable").checked,
+    } : null,
   };
-  try {
-    if (editingJobId) {
-      await api("PATCH", "/jobs/" + editingJobId, body);
-      toast("Job updated");
+}
+
+// Validate only policies being sent. An unrelated PATCH can safely omit an
+// unrepresentable stored threshold, but Dry Run always needs the full draft.
+function checkThreshold(body) {
+  if (!body.failure_policy) return;
+  const n = body.failure_policy.consecutive_failures;
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error("failure_policy.consecutive_failures must be an integer from 1 to 9007199254740991");
+  }
+}
+
+// JSON object key order is immaterial. Array order (including tied steps) matters.
+function sameValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b, k) && sameValue(a[k], b[k]));
+}
+
+function jobChanges(draft) {
+  return Object.fromEntries(Object.entries(draft).filter(([key, value]) => !sameValue(editor.original[key], value)));
+}
+
+function issueField(message) {
+  if (/^watchdog\.channels/.test(message)) return "#njChannels";
+  if (/^watchdog\.max_success_interval/.test(message)) return "#njInterval";
+  if (/^(invalid )?watchdog\b/.test(message)) return "#njWatchdog";
+  if (/^failure_policy\.alert_channels/.test(message)) return "#njAlerts";
+  if (/^failure_policy\.consecutive_failures/.test(message)) return "#njThreshold";
+  if (/^failure_policy\.cooldown/.test(message)) return "#njCooldown";
+  if (/^(invalid )?failure_policy\b/.test(message)) return "#njPolicy";
+  if (/^title\b/.test(message)) return "#njTitle";
+  if (/^(invalid )?cron\b/.test(message)) return "#njCron";
+  if (/^(invalid )?timezone\b/.test(message)) return "#njTz";
+  if (/^steps\b|job JSON|unknown field|cannot unmarshal/.test(message)) return "#njSteps";
+}
+
+function jobResult(title, issues = [], runtime = []) {
+  const status = $("#njStatus");
+  const heading = document.createElement("strong");
+  heading.textContent = title;
+  heading.className = issues.length ? "s-failed" : "s-success";
+  status.replaceChildren(heading);
+  for (const issue of issues) {
+    const field = issueField(issue);
+    const line = document.createElement("div");
+    if (field) {
+      const control = $(field);
+      control.setAttribute("aria-invalid", "true");
+      const link = document.createElement("button");
+      link.textContent = issue;
+      link.addEventListener("click", () => {
+        control.focus({preventScroll: true});
+        control.scrollIntoView({block: "center"});
+      });
+      line.append(link);
     } else {
-      await api("POST", "/jobs", body);
-      toast("Job created");
+      line.textContent = issue;
     }
-    closeJobForm(); loadJobs();
-  } catch (e) { toast(e.message, true); st.textContent = e.message; }
+    status.append(line);
+  }
+  if (runtime.length) {
+    const label = document.createElement("div");
+    label.textContent = "Runtime only";
+    label.className = "s-running";
+    status.append(label);
+    for (const note of runtime) {
+      const line = document.createElement("div");
+      line.className = "muted"; line.textContent = note; status.append(line);
+    }
+  }
+  status.scrollIntoView({block: "nearest"});
+}
+
+async function validateJob() {
+  if (!editor) return;
+  clearJobResult();
+  const version = draftVersion;
+  try {
+    const draft = jobDraft();
+    checkThreshold(draft);
+    $("#njValidate").disabled = true;
+    $("#njStatus").textContent = "Validating…";
+    const result = await api("POST", "/jobs/dry-run", draft);
+    if (version !== draftVersion) return;
+    if (typeof result?.valid !== "boolean") throw new Error("Invalid response from Dry Run");
+    const issues = [...(result.issues || [])];
+    if (!result.valid && !issues.length) issues.push("The server rejected this draft.");
+    jobResult(result.valid ? "Draft valid" : "Draft invalid", issues, result.runtime_only || []);
+  } catch (e) {
+    if (version === draftVersion) jobResult("Validation failed", [e.message]);
+  } finally {
+    if (version === draftVersion) $("#njValidate").disabled = false;
+  }
+}
+
+async function submitJob() {
+  if (!editor) return;
+  editRequest++;
+  clearJobResult();
+  const version = draftVersion;
+  const id = editor.id;
+  try {
+    const draft = jobDraft();
+    const body = id ? jobChanges(draft) : draft;
+    checkThreshold(body);
+    if (!Object.keys(body).length) {
+      $("#njStatus").textContent = "No changes to save.";
+      return;
+    }
+    $("#jobFields").disabled = true;
+    $("#njStatus").textContent = "Saving…";
+    if (id) await api("PATCH", "/jobs/" + encodeURIComponent(id), body);
+    else await api("POST", "/jobs", body);
+    toast(id ? "Job updated" : "Job created");
+    if (version === draftVersion) closeJobForm();
+    loadJobs();
+  } catch (e) {
+    if (version === draftVersion) jobResult("Save failed", [e.message]);
+  } finally {
+    if (version === draftVersion) $("#jobFields").disabled = false;
+  }
 }
 
 async function delJob(id, title) {
   if (!confirm('Delete job "' + title + '"?\nThis removes it and its execution history.')) return;
-  try { await api("DELETE", "/jobs/" + id); toast("Deleted " + title); loadJobs(); }
+  try {
+    await api("DELETE", "/jobs/" + encodeURIComponent(id));
+    if (editor?.id === id) closeJobForm();
+    toast("Deleted " + title); loadJobs();
+  }
   catch (e) { toast(e.message, true); }
 }
 
 async function trigger(id, title) {
   toast("Triggering " + title + "…");
   try {
-    const r = await api("POST", "/jobs/" + id + "/trigger?wait=true&timeout=60");
+    const r = await api("POST", "/jobs/" + encodeURIComponent(id) + "/trigger?wait=true&timeout=60");
     toast(title + ": " + r.status, r.status !== "success");
+    await loadJobs();
     loadExecs();
   } catch (e) { toast(e.message, true); }
 }
 
 const EXEC_PAGE_SIZE = 10;
-let execPage = 0;
+let execPage = 0, execRequest = 0;
 let jobTitles = {};  // job_id -> title, populated by loadJobs; used to label executions
 function jobLabel(id) { return id === "__adhoc__" ? "ad-hoc" : (jobTitles[id] || id); }
 
-function resetExecs() { execPage = 0; loadExecs(); }
-function pageExecs(delta) { execPage = Math.max(0, execPage + delta); loadExecs(); }
+function resetExecs() { execPage = 0; return loadExecs(); }
+function pageExecs(delta) { execPage = Math.max(0, execPage + delta); return loadExecs(); }
 
 async function loadExecs() {
   const el = $("#execs");
+  const request = ++execRequest;
+  $("#execPage").textContent = "page " + (execPage + 1);
+  $("#execPrev").disabled = execPage === 0;
+  $("#execNext").disabled = true;
   try {
     const inc = $("#incAdhoc").checked ? "&include_adhoc=true" : "";
     const st = $("#execStatus").value ? "&status=" + encodeURIComponent($("#execStatus").value) : "";
     const offset = execPage * EXEC_PAGE_SIZE;
-    const execs = await api("GET", `/executions?limit=${EXEC_PAGE_SIZE}&offset=${offset}` + inc + st);
+    const job = $("#execJob").value ? "&job_id=" + encodeURIComponent($("#execJob").value) : "";
+    const execs = await api("GET", `/executions?limit=${EXEC_PAGE_SIZE}&offset=${offset}` + inc + st + job);
+    if (request !== execRequest) return;
     // No total count from the API: prev disabled on the first page, next disabled
     // once a short page comes back (fewer than a full page => last page).
-    $("#execPage").textContent = "page " + (execPage + 1);
-    $("#execPrev").disabled = execPage === 0;
     $("#execNext").disabled = execs.length < EXEC_PAGE_SIZE;
     if (!execs.length) {
       el.innerHTML = `<div class="empty">${execPage ? "No more executions." : "No executions."}</div>`;
@@ -366,15 +736,15 @@ async function loadExecs() {
       const steps = (e.steps || []).map(s => `
         <div style="margin-top:8px">
           <span class="tag">${esc(s.type)}</span>
-          <b class="${"s-" + s.status}">${esc(s.step_id)}</b>
-          <span class="muted">· ${esc(s.status)} · exit ${s.exit_code} · ${dur(s.started_at, s.finished_at)}</span>
+          <b class="s-${esc(s.status)}">${esc(s.step_id)}</b>
+          <span class="muted">· ${esc(s.status)} · exit ${esc(s.exit_code)} · ${dur(s.started_at, s.finished_at)}</span>
           ${s.stdout ? `<pre>${esc(s.stdout)}</pre>` : ""}
           ${s.stderr ? `<pre style="border-color:var(--fail)">${esc(s.stderr)}</pre>` : ""}
           ${s.error ? `<div class="s-failed mono" style="margin-top:4px">${esc(s.error)}</div>` : ""}
         </div>`).join("");
       return `<details class="exec">
         <summary>
-          <span class="s-${e.status}" style="width:62px">${esc(e.status)}</span>
+          <span class="s-${esc(e.status)}" style="width:62px">${esc(e.status)}</span>
           <span style="flex:1; min-width:0">
             <b style="font-size:13px">${esc(jobLabel(e.job_id))}</b>
             <span class="faint mono" style="font-size:11px"> ${esc(e.job_id)}</span>
@@ -385,7 +755,7 @@ async function loadExecs() {
         <div class="body">${steps || '<span class="faint">no steps</span>'}</div>
       </details>`;
     }).join("");
-  } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  } catch (e) { if (request === execRequest) el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
 
 async function runSend() {

@@ -73,3 +73,61 @@ func TestMemoryQueueNoRateLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelWhileRateLimitedFinalizesBufferedTasks(t *testing.T) {
+	q := NewMemoryQueue[int](3, 1, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	handled := make(chan int, 3)
+	q.StartWorkers(ctx, func(ctx context.Context, p int) error {
+		if ctx.Err() == nil {
+			t.Error("handler should receive canceled context")
+		}
+		handled <- p
+		return nil
+	})
+	for i := 0; i < 3; i++ {
+		if err := q.Push(ctx, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.After(500 * time.Millisecond)
+	for q.Len() == 3 {
+		select {
+		case <-deadline:
+			t.Fatal("worker did not dequeue")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	q.CloseAndWait()
+	if len(handled) != 3 || q.Len() != 0 {
+		t.Fatalf("handled %d, remaining %d", len(handled), q.Len())
+	}
+	for i := 0; i < 3; i++ {
+		if got := <-handled; got != i {
+			t.Fatalf("task %d, want %d", got, i)
+		}
+	}
+	if err := q.Push(t.Context(), 4); err != ErrClosed {
+		t.Fatal(err)
+	}
+}
+
+func TestCloseReleasesBlockedPush(t *testing.T) {
+	q := NewMemoryQueue[int](1, 1, 0)
+	if err := q.Push(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	pushed := make(chan error, 1)
+	go func() { pushed <- q.Push(t.Context(), 2) }()
+	q.CloseAndWait()
+	select {
+	case err := <-pushed:
+		if err != ErrClosed {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("producer still blocked")
+	}
+}

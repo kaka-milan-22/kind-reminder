@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"crontab-reminder/internal/model"
@@ -15,30 +19,96 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db         *sql.DB
+	owner      *os.File
+	alertReady chan struct{}
 }
 
 func Open(dbPath string) (*Store, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	return open(dbPath, false)
+}
+
+// OpenForServer takes exclusive scheduler ownership before migrations or
+// recovery. Ordinary Store clients do not perform startup recovery.
+func OpenForServer(dbPath string) (*Store, error) {
+	return open(dbPath, true)
+}
+
+func open(dbPath string, server bool) (*Store, error) {
+	// database/sql can replace even a single pooled connection. Set
+	// foreign_keys and busy_timeout on every open, including replacements.
+	if dbPath == "" {
+		dbPath = "file:" // SQLite temporary database with URI options.
+	}
+	separator := "?"
+	if strings.Contains(dbPath, "?") {
+		separator = "&"
+	}
+	dsn := dbPath + separator + "_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	s := &Store{db: db, alertReady: make(chan struct{}, 1)}
+	if server {
+		s.owner, err = lockDatabase(db)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("acquire database ownership: %w", err)
+		}
+	}
 	if err := initDB(db); err != nil {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+var ErrDatabaseInUse = errors.New("database already owned by another server")
+
+func lockDatabase(db *sql.DB) (*os.File, error) {
+	// Let SQLite resolve URI filenames and options, then use one sidecar
+	// for all paths to the same file, independent of the HTTP port.
+	var path string
+	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&path); err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return nil, nil // In-memory or temporary database.
+	}
+	path, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrDatabaseInUse
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+func (s *Store) Close() error {
+	err := s.db.Close()
+	if s.owner != nil {
+		// Close releases flock. Never unlink the file while another startup
+		// could already have opened the same inode.
+		err = errors.Join(err, s.owner.Close())
+	}
+	return err
+}
 
 func initDB(db *sql.DB) error {
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -50,7 +120,12 @@ func initDB(db *sql.DB) error {
 
 // --- Migration system ---
 
-type migrationFn func(*sql.DB) error
+type migrationDB interface {
+	Exec(string, ...any) (sql.Result, error)
+	QueryRow(string, ...any) *sql.Row
+}
+
+type migrationFn func(migrationDB) error
 
 type migration struct {
 	version int
@@ -63,7 +138,9 @@ func runMigrations(db *sql.DB) error {
 	}
 
 	var current int
-	_ = db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current)
+	if err := db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
 
 	migrations := []migration{
 		{1, migration1BaseSchema},
@@ -71,23 +148,45 @@ func runMigrations(db *sql.DB) error {
 		{3, migration3RunningIndex},
 		{4, migration4DropLegacyJobColumns},
 		{5, migration5ExecutionTriggerFields},
+		{6, migration6UniqueCronSlots},
+		{7, migration7PipelineHistory},
+		{8, migration8Monitoring},
+		{9, migration9DisabledReason},
 	}
 
 	for _, m := range migrations {
 		if m.version <= current {
 			continue
 		}
-		if err := m.fn(db); err != nil {
+		if err := applyMigration(db, m); err != nil {
 			return fmt.Errorf("migration %d: %w", m.version, err)
-		}
-		if _, err := db.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, time.Now().UTC()); err != nil {
-			return fmt.Errorf("record migration %d: %w", m.version, err)
 		}
 	}
 	return nil
 }
 
-func migration1BaseSchema(db *sql.DB) error {
+func applyMigration(db *sql.DB, m migration) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := m.fn(tx); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("record schema version: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return errors.New("schema version was not recorded")
+	}
+	return tx.Commit()
+}
+
+func migration1BaseSchema(db migrationDB) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS jobs (
 id TEXT PRIMARY KEY,
@@ -134,7 +233,7 @@ created_at TIMESTAMP NOT NULL
 	return nil
 }
 
-func migration2StepsTables(db *sql.DB) error {
+func migration2StepsTables(db migrationDB) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS job_steps (
 id TEXT PRIMARY KEY,
@@ -174,16 +273,18 @@ FOREIGN KEY(execution_id) REFERENCES executions(id) ON DELETE CASCADE
 	return nil
 }
 
-func migration3RunningIndex(db *sql.DB) error {
+func migration3RunningIndex(db migrationDB) error {
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS uniq_running_job ON executions(job_id) WHERE status='running' AND job_id != '__adhoc__'`)
 	return err
 }
 
-func migration4DropLegacyJobColumns(db *sql.DB) error {
+func migration4DropLegacyJobColumns(db migrationDB) error {
 	cols := []string{"message", "channels_json"}
 	for _, col := range cols {
 		var count int
-		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name=?`, col).Scan(&count)
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name=?`, col).Scan(&count); err != nil {
+			return err
+		}
 		if count > 0 {
 			if _, err := db.Exec(`ALTER TABLE jobs DROP COLUMN ` + col); err != nil {
 				return fmt.Errorf("drop column %s: %w", col, err)
@@ -193,10 +294,10 @@ func migration4DropLegacyJobColumns(db *sql.DB) error {
 	return nil
 }
 
-func migration5ExecutionTriggerFields(db *sql.DB) error {
+func migration5ExecutionTriggerFields(db migrationDB) error {
 	stmts := []string{
 		// Recreate executions table with new fields
-		`CREATE TABLE IF NOT EXISTS executions_new (
+		`CREATE TABLE executions_new (
 id TEXT PRIMARY KEY,
 job_id TEXT NOT NULL,
 scheduled_at TIMESTAMP,
@@ -220,12 +321,17 @@ FROM executions`,
 		// Drop old indexes that reference executions
 		`DROP INDEX IF EXISTS uniq_running_job`,
 		`DROP INDEX IF EXISTS idx_exec_job_sched`,
-		// Swap tables
+		// DROP TABLE would cascade into execution_steps with foreign_keys ON.
+		// Stage all child rows inside this transaction, preserving their order.
+		`CREATE TEMP TABLE saved_execution_steps AS SELECT * FROM execution_steps ORDER BY rowid`,
+		`DELETE FROM execution_steps`,
 		`DROP TABLE executions`,
 		`ALTER TABLE executions_new RENAME TO executions`,
+		`INSERT INTO execution_steps SELECT * FROM saved_execution_steps ORDER BY rowid`,
+		`DROP TABLE saved_execution_steps`,
 		// Recreate indexes
 		`CREATE UNIQUE INDEX IF NOT EXISTS uniq_running_job ON executions(job_id) WHERE status='running' AND job_id != '__adhoc__'`,
-		`CREATE INDEX IF NOT EXISTS idx_exec_job_sched ON executions(job_id, scheduled_at) WHERE scheduled_at IS NOT NULL`,
+		`CREATE UNIQUE INDEX idx_exec_job_sched ON executions(job_id, scheduled_at) WHERE scheduled_at IS NOT NULL`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS uniq_idempotency ON executions(job_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
 	}
 	for _, s := range stmts {
@@ -234,6 +340,35 @@ FROM executions`,
 		}
 	}
 	return nil
+}
+
+// v5 allowed duplicate slots. The first row retains the slot. Keep the original
+// timestamp of every additional execution available to history readers, without
+// weakening the unique index or changing any execution IDs or child rows.
+func migration6UniqueCronSlots(db migrationDB) error {
+	if _, err := db.Exec(`ALTER TABLE executions ADD COLUMN legacy_scheduled_at TIMESTAMP`); err != nil {
+		return err
+	}
+	res, err := db.Exec(`
+UPDATE executions SET legacy_scheduled_at=scheduled_at, scheduled_at=NULL
+WHERE scheduled_at IS NOT NULL AND rowid NOT IN (
+    SELECT MIN(rowid) FROM executions WHERE scheduled_at IS NOT NULL GROUP BY job_id, scheduled_at
+)`)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		slog.Warn("duplicate cron slots found during migration, retaining timestamps in legacy_scheduled_at", "count", n)
+	}
+	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_exec_job_sched`); err != nil {
+		return err
+	}
+	_, err = db.Exec(`CREATE UNIQUE INDEX idx_exec_job_sched ON executions(job_id, scheduled_at) WHERE scheduled_at IS NOT NULL`)
+	return err
 }
 
 func min(a, b int) int {
@@ -253,8 +388,8 @@ func (s *Store) CreateJob(ctx context.Context, job *model.Job) error {
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO jobs(id, cron_expr, timezone, title, enabled, next_run_at, last_run_at, created_at, updated_at)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO jobs(id, cron_expr, timezone, title, enabled, next_run_at, last_run_at, created_at, updated_at, disabled_reason)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ?5=0 THEN 'created_disabled' END)
 `, job.ID, job.CronExpr, job.Timezone, job.Title, boolToInt(job.Enabled),
 		job.NextRunAt.UTC(), nullableTime(job.LastRunAt), job.CreatedAt.UTC(), job.UpdatedAt.UTC()); err != nil {
 		return err
@@ -263,14 +398,18 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 	if err := insertSteps(ctx, tx, job.ID, job.Steps); err != nil {
 		return err
 	}
+	if job.Watchdog != nil || job.FailurePolicy != nil {
+		if err := savePolicies(ctx, tx, job); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
+const jobColumns = `id, cron_expr, timezone, title, enabled, next_run_at, last_run_at, created_at, updated_at, watchdog, failure_policy`
+
 func (s *Store) GetJob(ctx context.Context, id string) (*model.Job, error) {
-	row := s.db.QueryRowContext(ctx, `
-SELECT id, cron_expr, timezone, title, enabled, next_run_at, last_run_at, created_at, updated_at
-FROM jobs WHERE id = ?
-`, id)
+	row := s.db.QueryRowContext(ctx, "SELECT "+jobColumns+" FROM jobs WHERE id=?", id)
 	job, err := scanJob(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -286,18 +425,49 @@ FROM jobs WHERE id = ?
 	return &job, nil
 }
 
-func (s *Store) ListJobs(ctx context.Context) ([]model.Job, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, cron_expr, timezone, title, enabled, next_run_at, last_run_at, created_at, updated_at
-FROM jobs ORDER BY created_at DESC
-`)
+// JobView is a read-only projection for authenticated API responses. Keep
+// monitoring data out of the execution snapshot and template namespace.
+type JobView struct {
+	model.Job
+	Monitoring struct {
+		ConsecutiveFailures int        `json:"consecutive_failures"`
+		LastSuccessAt       *time.Time `json:"last_success_at"`
+		DisabledReason      string     `json:"disabled_reason,omitempty"`
+	} `json:"monitoring"`
+}
+
+const jobViewQuery = "SELECT " + jobColumns + `,
+ COALESCE(json_extract(monitor_state,'$.Failures'),0), last_success_at,
+ CASE WHEN enabled=0 THEN COALESCE(disabled_reason,'unknown') ELSE '' END FROM jobs`
+
+func scanJobView(row interface{ Scan(...any) error }) (JobView, error) {
+	var v JobView
+	var err error
+	v.Job, err = scanJob(row, &v.Monitoring.ConsecutiveFailures, &v.Monitoring.LastSuccessAt, &v.Monitoring.DisabledReason)
+	return v, err
+}
+
+func (s *Store) GetJobView(ctx context.Context, id string) (*JobView, error) {
+	v, err := scanJobView(s.db.QueryRowContext(ctx, jobViewQuery+" WHERE id=?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	v.Steps, err = s.getJobSteps(ctx, id)
+	return &v, err
+}
+
+func (s *Store) ListJobViews(ctx context.Context) ([]JobView, error) {
+	rows, err := s.db.QueryContext(ctx, jobViewQuery+" ORDER BY created_at DESC")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]model.Job, 0)
+	out := make([]JobView, 0)
 	for rows.Next() {
-		j, err := scanJob(rows)
+		j, err := scanJobView(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -306,17 +476,35 @@ FROM jobs ORDER BY created_at DESC
 	return out, rows.Err()
 }
 
+func (s *Store) ListJobs(ctx context.Context) ([]model.Job, error) {
+	return s.queryJobs(ctx, "SELECT "+jobColumns+" FROM jobs ORDER BY created_at DESC")
+}
+
 func (s *Store) UpdateJob(ctx context.Context, job *model.Job) error {
+	return s.updateJob(ctx, job, nil)
+}
+
+// UpdateJobIfUnchanged prevents a PATCH based on an old snapshot from
+// overwriting a concurrent schedule advance or another edit.
+func (s *Store) UpdateJobIfUnchanged(ctx context.Context, job *model.Job, version time.Time) error {
+	version = version.UTC()
+	return s.updateJob(ctx, job, &version)
+}
+
+func (s *Store) updateJob(ctx context.Context, job *model.Job, version *time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
+	// SQLite evaluates the CASE against the previous row. Only a transition
+	// from enabled to disabled through Job CRUD establishes a manual disable.
 	res, err := tx.ExecContext(ctx, `
-UPDATE jobs SET cron_expr=?, timezone=?, title=?, enabled=?, next_run_at=?, updated_at=?
-WHERE id=?
-`, job.CronExpr, job.Timezone, job.Title, boolToInt(job.Enabled), job.NextRunAt.UTC(), job.UpdatedAt.UTC(), job.ID)
+UPDATE jobs SET cron_expr=?, timezone=?, title=?, enabled=?, next_run_at=?, updated_at=?,
+ disabled_reason=CASE WHEN ?4=1 THEN NULL WHEN enabled=1 THEN 'manual' ELSE disabled_reason END
+WHERE id=? AND (? IS NULL OR updated_at=?)
+`, job.CronExpr, job.Timezone, job.Title, boolToInt(job.Enabled), job.NextRunAt.UTC(), job.UpdatedAt.UTC(), job.ID, version, version)
 	if err != nil {
 		return err
 	}
@@ -325,9 +513,21 @@ WHERE id=?
 		return err
 	}
 	if n == 0 {
+		if version != nil {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)`, job.ID).Scan(&exists); err != nil {
+				return err
+			}
+			if exists {
+				return ErrConflict
+			}
+		}
 		return ErrNotFound
 	}
 
+	if err := savePolicies(ctx, tx, job); err != nil {
+		return err
+	}
 	// Full replace steps if provided
 	if job.Steps != nil {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM job_steps WHERE job_id=?`, job.ID); err != nil {
@@ -353,10 +553,13 @@ func (s *Store) DeleteJob(ctx context.Context, id string) error {
 }
 
 func (s *Store) ListDueJobs(ctx context.Context, upTo time.Time) ([]model.Job, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, cron_expr, timezone, title, enabled, next_run_at, last_run_at, created_at, updated_at
+	return s.queryJobs(ctx, "SELECT "+jobColumns+`
 FROM jobs WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at ASC
 `, upTo.UTC())
+}
+
+func (s *Store) queryJobs(ctx context.Context, query string, args ...any) ([]model.Job, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +580,7 @@ FROM jobs WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at ASC
 func (s *Store) getJobSteps(ctx context.Context, jobID string) ([]model.Step, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, job_id, step_id, order_index, type, config_json, timeout, retry, continue_on_error
-FROM job_steps WHERE job_id=? ORDER BY order_index ASC
+FROM job_steps WHERE job_id=? ORDER BY order_index, position
 `, jobID)
 	if err != nil {
 		return nil, err
@@ -387,16 +590,16 @@ FROM job_steps WHERE job_id=? ORDER BY order_index ASC
 }
 
 func insertSteps(ctx context.Context, tx *sql.Tx, jobID string, steps []model.Step) error {
-	for _, st := range steps {
+	for position, st := range steps {
 		cfg := "{}"
 		if len(st.Config) > 0 {
 			cfg = string(st.Config)
 		}
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO job_steps(id, job_id, step_id, order_index, type, config_json, timeout, retry, continue_on_error)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO job_steps(id, job_id, step_id, order_index, type, config_json, timeout, retry, continue_on_error, position)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `, st.ID, jobID, st.StepID, st.OrderIndex, st.Type, cfg,
-			st.Timeout, st.Retry, boolToInt(st.ContinueOnError)); err != nil {
+			st.Timeout, st.Retry, boolToInt(st.ContinueOnError), position); err != nil {
 			return err
 		}
 	}
@@ -421,11 +624,67 @@ func scanSteps(rows *sql.Rows) ([]model.Step, error) {
 
 // --- Executions ---
 
+// ClaimDueJob advances only the enabled schedule we actually observed. Late,
+// overlapping and duplicate slots advance without changing last_run_at. A
+// stale snapshot rolls back the tentative insert and leaves the job untouched.
+// A true return means the claim committed and can be handed to the queue.
+func (s *Store) ClaimDueJob(ctx context.Context, job model.Job, id string, next time.Time, late bool) (bool, error) {
+	if !next.After(job.NextRunAt) || next.IsZero() {
+		return false, errors.New("invalid schedule advance")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	scheduled := job.NextRunAt.UTC()
+	claimed := false
+	if !late {
+		res, err := tx.ExecContext(ctx, `
+INSERT INTO executions(id, job_id, scheduled_at, started_at, status, trigger_type, triggered_at, triggered_by)
+VALUES(?, ?, ?, ?, 'running', 'cron', ?, 'system')
+ON CONFLICT(job_id, scheduled_at) WHERE scheduled_at IS NOT NULL DO NOTHING
+ON CONFLICT(job_id) WHERE status='running' AND job_id != '__adhoc__' DO NOTHING`, id, job.ID, scheduled, now, now)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		claimed = n == 1
+	}
+	res, err := tx.ExecContext(ctx, `
+UPDATE jobs SET next_run_at=?, updated_at=?, last_run_at=CASE WHEN ? THEN ? ELSE last_run_at END
+WHERE id=? AND enabled=1 AND next_run_at=? AND cron_expr=? AND timezone=? AND updated_at=?`,
+		next.UTC(), now, claimed, scheduled, job.ID, scheduled, job.CronExpr, job.Timezone, job.UpdatedAt.UTC())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return claimed, nil
+}
+
 // InsertRunningExecution atomically inserts an execution with status=running.
 // scheduledAt is nil for manual/adhoc triggers.
 // idempotencyKey is optional; if non-empty, UNIQUE(job_id, idempotency_key) prevents duplicate inserts.
 // Returns (false, nil) on unique constraint conflict (already running or same scheduled_at).
 func (s *Store) InsertRunningExecution(ctx context.Context, id, jobID string, scheduledAt *time.Time, triggerType, triggeredBy, idempotencyKey string) (bool, error) {
+	// Cancellation during the insert must not leave a committed row that
+	// the caller believes was never created.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
 	now := time.Now().UTC()
 	var schedVal any
 	if scheduledAt != nil {
@@ -435,7 +694,7 @@ func (s *Store) InsertRunningExecution(ctx context.Context, id, jobID string, sc
 	if idempotencyKey != "" {
 		idemKey = idempotencyKey
 	}
-	_, err := s.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 INSERT INTO executions(id, job_id, scheduled_at, started_at, status, trigger_type, triggered_at, triggered_by, idempotency_key)
 VALUES(?, ?, ?, ?, 'running', ?, ?, ?, ?)
 `, id, jobID, schedVal, now, triggerType, now, nullableString(triggeredBy), idemKey)
@@ -445,13 +704,19 @@ VALUES(?, ?, ?, ?, 'running', ?, ?, ?, ?)
 		}
 		return false, err
 	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
 // Deprecated: prefer InsertRunningExecution.
 func (s *Store) InsertExecutionIfAbsent(ctx context.Context, executionID, jobID string, scheduledAt time.Time) (bool, error) {
 	t := scheduledAt.UTC()
-	_, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 INSERT INTO executions(id, job_id, scheduled_at, status, trigger_type, triggered_at) VALUES(?, ?, ?, 'pending', 'cron', CURRENT_TIMESTAMP)
 `, executionID, jobID, t)
 	if err != nil {
@@ -460,7 +725,8 @@ INSERT INTO executions(id, job_id, scheduled_at, status, trigger_type, triggered
 		}
 		return false, err
 	}
-	return true, nil
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 func (s *Store) MarkExecutionRunning(ctx context.Context, id string, startedAt time.Time) error {
@@ -469,24 +735,16 @@ func (s *Store) MarkExecutionRunning(ctx context.Context, id string, startedAt t
 }
 
 func (s *Store) MarkExecutionFinished(ctx context.Context, id string, status model.ExecutionStatus, finishedAt time.Time, errText string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE executions SET status=?, finished_at=?, error=? WHERE id=?`,
-		string(status), finishedAt.UTC(), nullableString(errText), id)
+	// Persist terminal state even after a disconnect or shutdown deadline.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := s.finishExecutions(ctx, id, status, finishedAt, errText, false)
 	return err
 }
 
-// RecoverStaleExecutions marks any execution that was left in "running" state
-// (e.g. from a previous crash or ungraceful restart) as failed. Returns the
-// number of executions that were recovered.
+// RecoverStaleExecutions runs after ownership acquisition, before admission.
 func (s *Store) RecoverStaleExecutions(ctx context.Context) (int, error) {
-	res, err := s.db.ExecContext(ctx, `
-UPDATE executions
-SET status='failed', finished_at=?, error='execution interrupted: server restart'
-WHERE status='running'`, time.Now().UTC())
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.RowsAffected()
-	return int(n), err
+	return s.finishExecutions(ctx, "", model.ExecutionFailed, time.Now().UTC(), "execution interrupted: server restart", true)
 }
 
 func (s *Store) AdvanceJobSchedule(ctx context.Context, jobID string, scheduledAt, nextRunAt time.Time) error {
@@ -503,12 +761,14 @@ func (s *Store) FastForwardJobNextRun(ctx context.Context, jobID string, nextRun
 
 // SaveExecutionStep saves a single step result. Truncates stdout/stderr to 8KB.
 func (s *Store) SaveExecutionStep(ctx context.Context, es model.ExecutionStep) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO execution_steps(id, execution_id, step_id, type, status, started_at, finished_at, exit_code, stdout, stderr, error)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `, es.ID, es.ExecutionID, es.StepID, es.Type, es.Status,
 		nullableTime(es.StartedAt), nullableTime(es.FinishedAt),
-		es.ExitCode, truncate(es.Stdout, 8192), truncate(es.Stderr, 8192), es.Error)
+		es.ExitCode, StepOutput(es.Stdout), StepOutput(es.Stderr), es.Error)
 	return err
 }
 
@@ -550,11 +810,16 @@ func (s *Store) ListExecutionsOpts(ctx context.Context, opts ListExecutionsOpts)
 		where = "WHERE " + strings.Join(conditions, " AND ")
 	}
 	args = append(args, opts.Limit, opts.Offset)
-	q := fmt.Sprintf(`SELECT id, job_id, scheduled_at, started_at, finished_at, status, error,
+	q := fmt.Sprintf(`SELECT id, job_id, scheduled_at, legacy_scheduled_at, started_at, finished_at, status, error,
 trigger_type, triggered_at, triggered_by
-FROM executions %s ORDER BY triggered_at DESC LIMIT ? OFFSET ?`, where)
+FROM executions %s ORDER BY triggered_at DESC, rowid LIMIT ? OFFSET ?`, where)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -572,21 +837,17 @@ FROM executions %s ORDER BY triggered_at DESC LIMIT ? OFFSET ?`, where)
 		return nil, err
 	}
 
-	// Fetch steps for each execution
-	for i, e := range out {
-		steps, err := s.getExecutionSteps(ctx, e.ID)
-		if err != nil {
-			return nil, err
-		}
-		out[i].Steps = steps
+	// The page is capped at 500, below SQLite's bind parameter limit.
+	if err := loadExecutionSteps(ctx, tx, out); err != nil {
+		return nil, err
 	}
-	return out, nil
+	return out, tx.Commit()
 }
 
 // GetExecution fetches a single execution by ID, including its steps.
 func (s *Store) GetExecution(ctx context.Context, id string) (*model.Execution, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, job_id, scheduled_at, started_at, finished_at, status, error,
+SELECT id, job_id, scheduled_at, legacy_scheduled_at, started_at, finished_at, status, error,
 trigger_type, triggered_at, triggered_by
 FROM executions WHERE id=?
 `, id)
@@ -609,7 +870,7 @@ FROM executions WHERE id=?
 // Returns ErrNotFound if not found.
 func (s *Store) FindExecutionByIdempotencyKey(ctx context.Context, jobID, key string) (*model.Execution, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, job_id, scheduled_at, started_at, finished_at, status, error,
+SELECT id, job_id, scheduled_at, legacy_scheduled_at, started_at, finished_at, status, error,
 trigger_type, triggered_at, triggered_by
 FROM executions WHERE job_id=? AND idempotency_key=?
 `, jobID, key)
@@ -625,14 +886,17 @@ FROM executions WHERE job_id=? AND idempotency_key=?
 
 func scanExecution(row interface{ Scan(dest ...any) error }) (model.Execution, error) {
 	var e model.Execution
-	var scheduledAt sql.NullTime
+	var scheduledAt, legacyScheduledAt sql.NullTime
 	var startedAt, finishedAt sql.NullTime
 	var triggeredAt sql.NullTime
 	var errText, triggeredBy sql.NullString
 	var triggerType string
-	if err := row.Scan(&e.ID, &e.JobID, &scheduledAt, &startedAt, &finishedAt, &e.Status, &errText,
+	if err := row.Scan(&e.ID, &e.JobID, &scheduledAt, &legacyScheduledAt, &startedAt, &finishedAt, &e.Status, &errText,
 		&triggerType, &triggeredAt, &triggeredBy); err != nil {
 		return model.Execution{}, err
+	}
+	if !scheduledAt.Valid {
+		scheduledAt = legacyScheduledAt
 	}
 	if scheduledAt.Valid {
 		t := scheduledAt.Time.UTC()
@@ -659,22 +923,41 @@ func scanExecution(row interface{ Scan(dest ...any) error }) (model.Execution, e
 	return e, nil
 }
 
-func (s *Store) getExecutionSteps(ctx context.Context, executionID string) ([]model.ExecutionStep, error) {
-	rows, err := s.db.QueryContext(ctx, `
+type stepReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func (s *Store) getExecutionSteps(ctx context.Context, id string) ([]model.ExecutionStep, error) {
+	page := []model.Execution{{ID: id}}
+	err := loadExecutionSteps(ctx, s.db, page)
+	return page[0].Steps, err
+}
+
+func loadExecutionSteps(ctx context.Context, db stepReader, page []model.Execution) error {
+	if len(page) == 0 {
+		return nil
+	}
+	ids := make([]any, len(page))
+	byID := make(map[string]*model.Execution, len(page))
+	for i := range page {
+		ids[i] = page[i].ID
+		byID[page[i].ID] = &page[i]
+		page[i].Steps = []model.ExecutionStep{}
+	}
+	markers := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	rows, err := db.QueryContext(ctx, `
 SELECT id, execution_id, step_id, type, status, started_at, finished_at, exit_code, stdout, stderr, error
-FROM execution_steps WHERE execution_id=? ORDER BY rowid ASC
-`, executionID)
+FROM execution_steps WHERE execution_id IN (`+markers+`) ORDER BY execution_id,rowid`, ids...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	out := make([]model.ExecutionStep, 0)
 	for rows.Next() {
 		var es model.ExecutionStep
 		var startedAt, finishedAt sql.NullTime
 		if err := rows.Scan(&es.ID, &es.ExecutionID, &es.StepID, &es.Type, &es.Status,
 			&startedAt, &finishedAt, &es.ExitCode, &es.Stdout, &es.Stderr, &es.Error); err != nil {
-			return nil, err
+			return err
 		}
 		if startedAt.Valid {
 			t := startedAt.Time.UTC()
@@ -684,9 +967,10 @@ FROM execution_steps WHERE execution_id=? ORDER BY rowid ASC
 			t := finishedAt.Time.UTC()
 			es.FinishedAt = &t
 		}
-		out = append(out, es)
+		e := byID[es.ExecutionID]
+		e.Steps = append(e.Steps, es)
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // --- Stats helpers ---
@@ -856,12 +1140,24 @@ func (s *Store) DeleteProvider(ctx context.Context, id string) error {
 var ErrNotFound = errors.New("not found")
 var ErrConflict = errors.New("conflict")
 
-func scanJob(scanner interface{ Scan(dest ...any) error }) (model.Job, error) {
+func scanJob(scanner interface{ Scan(dest ...any) error }, extra ...any) (model.Job, error) {
 	var j model.Job
 	var enabled int
 	var lastRun sql.NullTime
-	if err := scanner.Scan(&j.ID, &j.CronExpr, &j.Timezone, &j.Title, &enabled, &j.NextRunAt, &lastRun, &j.CreatedAt, &j.UpdatedAt); err != nil {
+	var watchdog, policy sql.NullString
+	fields := []any{&j.ID, &j.CronExpr, &j.Timezone, &j.Title, &enabled, &j.NextRunAt, &lastRun, &j.CreatedAt, &j.UpdatedAt, &watchdog, &policy}
+	if err := scanner.Scan(append(fields, extra...)...); err != nil {
 		return model.Job{}, err
+	}
+	if watchdog.Valid {
+		if err := json.Unmarshal([]byte(watchdog.String), &j.Watchdog); err != nil {
+			return j, err
+		}
+	}
+	if policy.Valid {
+		if err := json.Unmarshal([]byte(policy.String), &j.FailurePolicy); err != nil {
+			return j, err
+		}
 	}
 	j.Enabled = enabled == 1
 	j.NextRunAt = j.NextRunAt.UTC()
@@ -906,11 +1202,13 @@ func isUniqueViolation(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "unique")
 }
 
-func truncate(s string, maxBytes int) string {
+func StepOutput(s string) string {
+	const maxBytes = 8192
+	s = strings.ToValidUTF8(s, "�")
 	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes]
+	return strings.ToValidUTF8(s[:maxBytes], "")
 }
 
 func (s *Store) ListOverdueEnabledJobs(ctx context.Context, now time.Time) ([]model.Job, error) {

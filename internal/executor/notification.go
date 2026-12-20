@@ -61,9 +61,33 @@ func (e *NotificationExecutor) Execute(ctx context.Context, runCtx *model.RunCon
 		payload.Title = title
 	}
 
+	if runCtx.SentChannels == nil {
+		runCtx.SentChannels = make(map[string]map[string]bool)
+	}
+	stepKey := step.ID
+	if stepKey == "" {
+		stepKey = step.StepID
+	}
+	sent := runCtx.SentChannels[stepKey]
+	if sent == nil {
+		sent = make(map[string]bool)
+		runCtx.SentChannels[stepKey] = sent
+	}
+
 	var errs []error
-	sent := 0
+	seen := make(map[string]bool, len(cfg.Channels))
 	for _, chID := range cfg.Channels {
+		if seen[chID] {
+			continue
+		}
+		seen[chID] = true
+		if sent[chID] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("channel %q: %w", chID, err))
+			continue
+		}
 		ch, err := e.store.GetChannelResource(ctx, chID)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("channel %q: %w", chID, err))
@@ -81,10 +105,10 @@ func (e *NotificationExecutor) Execute(ctx context.Context, runCtx *model.RunCon
 			errs = append(errs, fmt.Errorf("send to %q: %w", chID, err))
 			continue
 		}
-		sent++
+		sent[chID] = true
 	}
 
-	stdout := fmt.Sprintf("%d/%d channels sent", sent, len(cfg.Channels))
+	stdout := fmt.Sprintf("%d/%d channels sent", len(sent), len(seen))
 	if len(errs) > 0 {
 		// Report every channel failure, not just the last one.
 		return model.StepResult{Status: "failed", Stdout: stdout, Error: errors.Join(errs...).Error()}

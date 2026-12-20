@@ -39,6 +39,9 @@ type RunContext struct {
 	ScheduledAt time.Time
 	Results     map[string]StepResult     // step_id → result
 	Overrides   map[string]map[string]any // step_id → config overrides
+	// Successful deliveries are local to this run, across attempts of a
+	// single step. Never cache them on the shared notification executor.
+	SentChannels map[string]map[string]bool // step row ID → channel ID
 }
 
 type ExecutionStep struct {

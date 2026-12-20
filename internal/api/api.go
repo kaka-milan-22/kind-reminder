@@ -8,15 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"crontab-reminder/internal/config"
 	cronx "crontab-reminder/internal/cron"
 	"crontab-reminder/internal/model"
 	"crontab-reminder/internal/notifier"
+	"crontab-reminder/internal/pipeline"
 	"crontab-reminder/internal/store"
 
 	"github.com/go-chi/chi/v5"
@@ -29,7 +32,13 @@ type Server struct {
 	notifiers   notifier.Registry
 	stats       StatsConfig
 	runner      JobRunner
+	pipeline    *pipeline.PipelineRunner
 	manualSlots chan struct{}
+	workCtx     context.Context
+	cancelWork  context.CancelFunc
+	admission   sync.Mutex
+	closing     bool
+	active      sync.WaitGroup
 }
 
 type SchedulerStatusProvider interface {
@@ -62,7 +71,49 @@ func New(st *store.Store, apiToken string, stats StatsConfig, notifiers notifier
 	if workers < 1 {
 		workers = 10
 	}
-	return &Server{manualSlots: make(chan struct{}, workers), store: st, apiToken: apiToken, stats: stats, notifiers: notifiers, runner: runner}
+	workCtx, cancel := context.WithCancel(context.Background())
+	return &Server{
+		manualSlots: make(chan struct{}, workers), store: st, apiToken: apiToken,
+		stats: stats, notifiers: notifiers, runner: runner, pipeline: pipeline.New(st, notifiers, slog.Default()), workCtx: workCtx, cancelWork: cancel,
+	}
+}
+
+// Track the actual handlers inside TimeoutHandler, whose outer request can
+// return before the handler goroutine finishes using SQLite.
+func (s *Server) trackRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.admission.Lock()
+		if s.closing {
+			s.admission.Unlock()
+			writeErr(w, http.StatusServiceUnavailable, errors.New("server shutting down"))
+			return
+		}
+		s.active.Add(1)
+		s.admission.Unlock()
+		defer s.active.Done()
+
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stop := context.AfterFunc(s.workCtx, cancel)
+		defer stop()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) StopIntake() {
+	s.admission.Lock()
+	s.closing = true
+	s.admission.Unlock()
+}
+
+// Shutdown allows admitted handlers and detached manual executions to drain.
+// On deadline cancel their work and still join their terminal DB writes.
+func (s *Server) Shutdown(ctx context.Context) {
+	s.StopIntake()
+	stop := context.AfterFunc(ctx, s.cancelWork)
+	defer stop()
+	defer s.cancelWork()
+	s.active.Wait()
 }
 
 func (s *Server) Router() http.Handler {
@@ -81,8 +132,10 @@ func (s *Server) Router() http.Handler {
 		// or a wedged handler can't hold a connection indefinitely.
 		r.Group(func(r chi.Router) {
 			r.Use(timeoutMiddleware(15 * time.Second))
+			r.Use(s.trackRequests)
 			r.Get("/stats", s.statsHandler)
 			r.Post("/jobs", s.createJob)
+			r.Post("/jobs/dry-run", s.dryRun)
 			r.Get("/jobs", s.listJobs)
 			r.Get("/jobs/{id}", s.getJob)
 			r.Patch("/jobs/{id}", s.patchJob)
@@ -101,14 +154,18 @@ func (s *Server) Router() http.Handler {
 		// ceiling than the fast routes but still bound it so it can't hang.
 		r.Group(func(r chi.Router) {
 			r.Use(timeoutMiddleware(30 * time.Second))
+			r.Use(s.trackRequests)
 			r.Post("/diagnostics/smtp", s.smtpDiagnosticHandler)
 		})
 
 		// Long-running synchronous endpoints: no blanket timeout. /send runs
 		// steps inline (per-step timeout, up to 5min by default) and trigger
 		// honors its own ?wait timeout; both manage their own ctx deadlines.
-		r.Post("/send", s.sendHandler)
-		r.Post("/jobs/{id}/trigger", s.triggerJob)
+		r.Group(func(r chi.Router) {
+			r.Use(s.trackRequests)
+			r.Post("/send", s.sendHandler)
+			r.Post("/jobs/{id}/trigger", s.triggerJob)
+		})
 	})
 	return r
 }
@@ -134,19 +191,23 @@ type stepRequest struct {
 }
 
 type createJobRequest struct {
-	Cron     string        `json:"cron"`
-	Timezone string        `json:"timezone"`
-	Title    string        `json:"title"`
-	Enabled  bool          `json:"enabled"`
-	Steps    []stepRequest `json:"steps"`
+	Watchdog      *model.Watchdog      `json:"watchdog"`
+	FailurePolicy *model.FailurePolicy `json:"failure_policy"`
+	Cron          string               `json:"cron"`
+	Timezone      string               `json:"timezone"`
+	Title         string               `json:"title"`
+	Enabled       bool                 `json:"enabled"`
+	Steps         []stepRequest        `json:"steps"`
 }
 
 type patchJobRequest struct {
-	Cron     *string        `json:"cron"`
-	Timezone *string        `json:"timezone"`
-	Title    *string        `json:"title"`
-	Enabled  *bool          `json:"enabled"`
-	Steps    *[]stepRequest `json:"steps"`
+	Watchdog      json.RawMessage `json:"watchdog"`
+	FailurePolicy json.RawMessage `json:"failure_policy"`
+	Cron          *string         `json:"cron"`
+	Timezone      *string         `json:"timezone"`
+	Title         *string         `json:"title"`
+	Enabled       *bool           `json:"enabled"`
+	Steps         json.RawMessage `json:"steps"`
 }
 
 func stepsFromRequest(reqs []stepRequest) []model.Step {
@@ -178,7 +239,12 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := validateJobRequest(req.Cron, req.Timezone, req.Title, req.Steps); err != nil {
+	steps := stepsFromRequest(req.Steps)
+	if err := validateJobRequest(req.Cron, req.Timezone, req.Title, steps); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.checkPolicies(r.Context(), req.Watchdog, req.FailurePolicy); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -189,6 +255,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job := &model.Job{
+		Watchdog: req.Watchdog, FailurePolicy: req.FailurePolicy,
 		ID:        uuid.NewString(),
 		CronExpr:  req.Cron,
 		Timezone:  req.Timezone,
@@ -197,7 +264,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		NextRunAt: nextRun,
 		CreatedAt: now,
 		UpdatedAt: now,
-		Steps:     stepsFromRequest(req.Steps),
+		Steps:     steps,
 	}
 	if err := s.store.CreateJob(r.Context(), job); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -207,7 +274,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
-	jobs, err := s.store.ListJobs(r.Context())
+	jobs, err := s.store.ListJobViews(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -217,7 +284,7 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	job, err := s.store.GetJob(r.Context(), id)
+	job, err := s.store.GetJobView(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, err)
@@ -248,6 +315,26 @@ func (s *Server) patchJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updated := *current
+	if req.Watchdog != nil || req.FailurePolicy != nil {
+		if req.Watchdog != nil {
+			updated.Watchdog = nil
+			if err := decodeBody(bytes.NewReader(req.Watchdog), &updated.Watchdog); err != nil {
+				writeErr(w, http.StatusBadRequest, errors.New("invalid watchdog"))
+				return
+			}
+		}
+		if req.FailurePolicy != nil {
+			updated.FailurePolicy = nil
+			if err := decodeBody(bytes.NewReader(req.FailurePolicy), &updated.FailurePolicy); err != nil {
+				writeErr(w, http.StatusBadRequest, errors.New("invalid failure_policy"))
+				return
+			}
+		}
+		if err := s.checkPolicies(r.Context(), updated.Watchdog, updated.FailurePolicy); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 	cronChanged, tzChanged, enabledChanged := false, false, false
 
 	if req.Cron != nil {
@@ -266,16 +353,21 @@ func (s *Server) patchJob(w http.ResponseWriter, r *http.Request) {
 		updated.Enabled = *req.Enabled
 	}
 	if req.Steps != nil {
-		updated.Steps = stepsFromRequest(*req.Steps)
-	} else {
-		updated.Steps = nil // don't replace steps if not provided
+		var steps []stepRequest
+		if err := decodeBody(bytes.NewReader(req.Steps), &steps); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		updated.Steps = stepsFromRequest(steps)
 	}
-
-	if err := validateJobFields(updated.CronExpr, updated.Timezone, updated.Title); err != nil {
+	if err := validateJobRequest(updated.CronExpr, updated.Timezone, updated.Title, updated.Steps); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 
+	if req.Steps == nil {
+		updated.Steps = nil
+	}
 	if updated.Enabled && (cronChanged || tzChanged || enabledChanged) {
 		nextRun, err := cronx.NextRun(updated.CronExpr, updated.Timezone, time.Now().UTC())
 		if err != nil {
@@ -286,7 +378,11 @@ func (s *Server) patchJob(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.UpdatedAt = time.Now().UTC()
 
-	if err := s.store.UpdateJob(r.Context(), &updated); err != nil {
+	if err := s.store.UpdateJobIfUnchanged(r.Context(), &updated, current.UpdatedAt); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, errors.New("job changed concurrently"))
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, err)
 			return
@@ -295,7 +391,7 @@ func (s *Server) patchJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Re-fetch to include updated steps
-	result, err := s.store.GetJob(r.Context(), id)
+	result, err := s.store.GetJobView(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -403,35 +499,20 @@ func (s *Server) reserveExecution(w http.ResponseWriter) bool {
 
 // --- Validation ---
 
-func validateJobRequest(cron, tz, title string, steps []stepRequest) error {
-	if err := validateJobFields(cron, tz, title); err != nil {
-		return err
-	}
-	for _, st := range steps {
-		if strings.TrimSpace(st.StepID) == "" {
-			return errors.New("step_id is required")
-		}
-		if st.Type != "shell" && st.Type != "webhook" && st.Type != "notification" {
-			return errors.New("step type must be shell, webhook, or notification")
-		}
-	}
-	return nil
-}
-
-func validateJobFields(cron, tz, title string) error {
-	if strings.TrimSpace(cron) == "" {
-		return errors.New("cron is required")
-	}
-	if _, err := cronx.Parse(cron); err != nil {
-		return err
-	}
-	if err := cronx.ValidateTimezone(tz); err != nil {
-		return err
-	}
+func validateJobRequest(cron, tz, title string, steps []model.Step) error {
 	if strings.TrimSpace(title) == "" {
 		return errors.New("title is required")
 	}
-	return nil
+	if strings.TrimSpace(cron) == "" {
+		return errors.New("cron is required")
+	}
+	if err := cronx.ValidateTimezone(tz); err != nil {
+		return errors.New("invalid timezone")
+	}
+	if _, err := cronx.NextRun(cron, tz, time.Now()); err != nil {
+		return errors.New("invalid cron or no next occurrence")
+	}
+	return pipeline.Validate(steps)
 }
 
 // --- Helpers ---
@@ -448,9 +529,19 @@ func parseInt(s string, def int) int {
 }
 
 func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(r.Body)
+	return decodeBody(r.Body, dst)
+}
+
+func decodeBody(body io.Reader, dst any) error {
+	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("expected one JSON value")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

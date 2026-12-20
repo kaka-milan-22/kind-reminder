@@ -155,3 +155,28 @@ webhook:
 		t.Fatalf("cfg.Lists[webhook.urls] = %v", got)
 	}
 }
+
+func TestHistoryRetentionOptIn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixture.yaml")
+	t.Setenv("CONFIG_FILE", path)
+	t.Setenv("HISTORY_RETENTION", "")
+	for _, tc := range []struct {
+		input   string
+		want    time.Duration
+		invalid bool
+	}{
+		{"", 0, false}, {"0", 0, false}, {"720h", 720 * time.Hour, false}, {"-1h", 0, true}, {"invalid", 0, true},
+	} {
+		data := "api_token: synthetic\n"
+		if tc.input != "" {
+			data += "history:\n  retention: " + tc.input + "\n"
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load()
+		if (err != nil) != tc.invalid || cfg.HistoryRetention != tc.want {
+			t.Fatalf("retention %q = %s, %v", tc.input, cfg.HistoryRetention, err)
+		}
+	}
+}

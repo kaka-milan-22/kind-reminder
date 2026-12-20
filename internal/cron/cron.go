@@ -2,6 +2,7 @@ package cron
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	robfigcron "github.com/robfig/cron/v3"
@@ -16,6 +17,14 @@ var parser = robfigcron.NewParser(
 )
 
 func Parse(expr string) (robfigcron.Schedule, error) {
+	// robfig/cron v3.0.1 assumes a space and a nonempty schedule after
+	// an optional timezone prefix. Reject incomplete input before parsing.
+	if strings.HasPrefix(expr, "TZ=") || strings.HasPrefix(expr, "CRON_TZ=") {
+		prefix, schedule, _ := strings.Cut(expr, " ")
+		if strings.HasSuffix(prefix, "=") || strings.TrimSpace(schedule) == "" {
+			return nil, fmt.Errorf("invalid cron expression: expected timezone and schedule")
+		}
+	}
 	s, err := parser.Parse(expr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid cron expression: %w", err)
@@ -34,24 +43,18 @@ func NextRun(expr, tz string, from time.Time) (time.Time, error) {
 	}
 	scheduledLocal := from.In(loc)
 	nextLocal := s.Next(scheduledLocal)
+	if nextLocal.IsZero() || !nextLocal.After(scheduledLocal) {
+		return time.Time{}, fmt.Errorf("cron expression %q has no next occurrence after %s", expr, scheduledLocal)
+	}
 	return nextLocal.UTC(), nil
 }
 
 func NextRunAfter(expr, tz string, from, afterUTC time.Time) (time.Time, error) {
-	next, err := NextRun(expr, tz, from.UTC())
-	if err != nil {
-		return time.Time{}, err
+	// No-catchup: skip the entire outage, regardless of its duration.
+	if afterUTC.After(from) {
+		from = afterUTC
 	}
-	for i := 0; i < 10000 && !next.After(afterUTC.UTC()); i++ {
-		next, err = NextRun(expr, tz, next)
-		if err != nil {
-			return time.Time{}, err
-		}
-	}
-	if !next.After(afterUTC.UTC()) {
-		return time.Time{}, fmt.Errorf("cannot calculate next run after %s", afterUTC.UTC())
-	}
-	return next, nil
+	return NextRun(expr, tz, from)
 }
 
 func ValidateTimezone(tz string) error {

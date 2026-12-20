@@ -87,7 +87,8 @@ func TestTelegramFailureAcrossExecutionAPIAndLogs(t *testing.T) {
 	defer st.Close()
 	var logs bytes.Buffer
 	sched := scheduler.New(st, nil, slog.New(slog.NewTextHandler(&logs, nil)), scheduler.Config{Workers: 1})
-	router := New(st, "test-token", StatsConfig{}, nil, sched).Router()
+	server := New(st, "test-token", StatsConfig{}, nil, sched)
+	router := server.Router()
 	call := func(method, path, body string, want int) string {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer test-token")
@@ -117,7 +118,11 @@ func TestTelegramFailureAcrossExecutionAPIAndLogs(t *testing.T) {
 	if !strings.Contains(execution, "invalid telegram request") {
 		t.Fatal("missing failure category")
 	}
-	for _, v := range []string{logs.String(), execution, call("POST", "/send", `{"steps":`+steps+`}`, 200), call("GET", "/providers", "", 200)} {
+	adhoc := call("POST", "/send", `{"steps":`+steps+`}`, 200)
+	providers := call("GET", "/providers", "", 200)
+	// The terminal row can be visible before the manual runner's last log.
+	server.Shutdown(t.Context())
+	for _, v := range []string{logs.String(), execution, adhoc, providers} {
 		if strings.Contains(v, secret) {
 			t.Fatal("provider credential exposed")
 		}

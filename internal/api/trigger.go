@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"crontab-reminder/internal/model"
+	"crontab-reminder/internal/pipeline"
 	"crontab-reminder/internal/store"
 
 	"github.com/go-chi/chi/v5"
@@ -64,13 +64,22 @@ func (s *Server) triggerJob(w http.ResponseWriter, r *http.Request) {
 	// Parse request body (max 64KB)
 	var req triggerRequest
 	if r.ContentLength != 0 {
-		dec := json.NewDecoder(r.Body)
-		if err := dec.Decode(&req); err != nil && err != io.EOF {
+		if err := decodeJSON(r, &req); err != nil && err != io.EOF {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 	}
 
+	if len(req.Override) > 0 {
+		steps, err := pipeline.EffectiveSteps(job.Steps, req.Override)
+		if err == nil {
+			err = pipeline.Validate(steps)
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 	if !s.reserveExecution(w) {
 		return
 	}
@@ -89,11 +98,12 @@ func (s *Server) triggerJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Launch execution in background (always uses background context so HTTP disconnect doesn't cancel it)
-	go func() {
+	// A disconnect ends only the wait. Shutdown still owns the execution.
+	// The admitted handler holds the counter until this goroutine is tracked.
+	s.active.Go(func() {
 		defer func() { <-s.manualSlots }()
-		s.runner.RunExecution(context.Background(), job, execID, nil, req.Override)
-	}()
+		s.runner.RunExecution(s.workCtx, job, execID, nil, req.Override)
+	})
 
 	// Check ?wait=true
 	waitParam := r.URL.Query().Get("wait")

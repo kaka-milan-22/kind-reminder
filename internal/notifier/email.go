@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/smtp"
 	"strings"
+	"time"
 
 	"crontab-reminder/internal/model"
 )
@@ -52,7 +53,11 @@ func (n *EmailNotifier) Send(ctx context.Context, payload model.NotificationPayl
 	}
 	// net/smtp ignores context; bound the whole session with a connection
 	// deadline so a stalling server can't hang past the caller's timeout.
-	_ = conn.SetDeadline(smtpDeadline(ctx))
+	deadline := smtpDeadline(ctx)
+	_ = conn.SetDeadline(deadline)
+	// Shutdown can cancel a step well before its original SMTP deadline.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	client, err := smtp.NewClient(conn, n.cfg.Host)
 	if err != nil {
 		_ = conn.Close()
@@ -99,8 +104,13 @@ func (n *EmailNotifier) Send(ctx context.Context, payload model.NotificationPayl
 		return fmt.Errorf("smtp DATA finish via %s: %w", addr, err)
 	}
 
-	if err := client.Quit(); err != nil {
-		return fmt.Errorf("smtp QUIT via %s: %w", addr, err)
+	// Close on the DATA writer already read the final 250. A missing 221
+	// cannot undo acceptance and must never cause a duplicate submission.
+	if limit := time.Now().Add(time.Second); limit.Before(deadline) {
+		deadline = limit
+	}
+	if conn.SetDeadline(deadline) == nil {
+		_ = client.Quit()
 	}
 	return nil
 }

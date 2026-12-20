@@ -5,6 +5,33 @@ import (
 	"time"
 )
 
+func TestNextRunAfterLongOutageAndFutureBounds(t *testing.T) {
+	now := time.Date(2026, 3, 8, 13, 0, 0, 0, time.UTC) // 09:00 after US spring forward
+	for _, tc := range []struct {
+		expr       string
+		from, want time.Time
+	}{
+		{"* * * * *", now.AddDate(0, 0, -30), now.Add(time.Minute)},
+		{"0 9 * * *", now.AddDate(0, 0, -30), now.Add(24 * time.Hour)},
+		{"0 9 * * *", now.AddDate(0, 0, 1), now.Add(48 * time.Hour)},
+	} {
+		got, err := NextRunAfter(tc.expr, "America/New_York", tc.from, now)
+		if err != nil || !got.Equal(tc.want) {
+			t.Fatalf("NextRunAfter(%q, %v) = %v, %v, want %v", tc.expr, tc.from, got, err, tc.want)
+		}
+	}
+}
+
+func TestUnsatisfiableSchedule(t *testing.T) {
+	now := time.Now().UTC()
+	if _, err := NextRun("0 0 31 2 *", "UTC", now); err == nil {
+		t.Fatal("accepted February 31")
+	}
+	if _, err := NextRunAfter("0 0 31 2 *", "UTC", now.AddDate(-1, 0, 0), now); err == nil {
+		t.Fatal("fast-forward accepted February 31")
+	}
+}
+
 func TestNextRunEveryMinute(t *testing.T) {
 	from := time.Date(2026, 2, 21, 10, 0, 0, 0, time.UTC)
 	next, err := NextRun("*/1 * * * *", "UTC", from)

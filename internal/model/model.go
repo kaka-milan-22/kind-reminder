@@ -14,16 +14,18 @@ const (
 )
 
 type Job struct {
-	ID        string     `json:"id"`
-	CronExpr  string     `json:"cron"`
-	Timezone  string     `json:"timezone"`
-	Title     string     `json:"title"`
-	Enabled   bool       `json:"enabled"`
-	NextRunAt time.Time  `json:"next_run_at"`
-	LastRunAt *time.Time `json:"last_run_at,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
-	Steps     []Step     `json:"steps,omitempty"`
+	ID            string         `json:"id"`
+	CronExpr      string         `json:"cron"`
+	Timezone      string         `json:"timezone"`
+	Title         string         `json:"title"`
+	Enabled       bool           `json:"enabled"`
+	NextRunAt     time.Time      `json:"next_run_at"`
+	LastRunAt     *time.Time     `json:"last_run_at,omitempty"`
+	CreatedAt     time.Time      `json:"created_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
+	Steps         []Step         `json:"steps,omitempty"`
+	Watchdog      *Watchdog      `json:"watchdog,omitempty"`
+	FailurePolicy *FailurePolicy `json:"failure_policy,omitempty"`
 }
 
 type ChannelResource struct {
